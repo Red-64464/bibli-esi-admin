@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import MotionOverlay from "./MotionOverlay";
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Camera, FileText, ImagePlus, Loader2, X } from "lucide-react";
@@ -246,10 +247,24 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
             </div>
             <p className="text-xs text-biblio-muted">{shelfLetter && shelfNumber ? `Rangée choisie : ${shelfLetter}${shelfNumber}` : "Exemple : A1"}</p>
           </fieldset>
-          <label className="block text-xs font-medium text-biblio-muted">Note pour l'équipe (optionnel)<textarea value={notes} onChange={(event) => setNotes(event.target.value)} className="mt-1 h-20 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-biblio-text" placeholder="Ex. Édition abîmée, titre difficile à lire…" /></label>
+          <label className="block text-xs font-medium text-biblio-muted">Note pour l&apos;équipe (optionnel)<textarea value={notes} onChange={(event) => setNotes(event.target.value)} className="mt-1 h-20 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-biblio-text" placeholder="Ex. Édition abîmée, titre difficile à lire…" /></label>
         </div>
         <div className="flex justify-end gap-3 border-t border-white/10 px-6 py-4"><button type="button" onClick={onClose} className="rounded-lg bg-white/10 px-4 py-2.5 text-sm">Annuler</button><button disabled={saving} className="flex items-center gap-2 rounded-lg bg-biblio-accent px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">{saving && <Loader2 className="h-4 w-4 animate-spin" />} Envoyer dans « À identifier »</button></div>
       </form>
     </MotionOverlay>
   );
+}
+
+if (import.meta.env.DEV) {
+  PhotoField.propTypes = {
+    label: PropTypes.string.isRequired,
+    help: PropTypes.string,
+    file: PropTypes.instanceOf(File),
+    onChange: PropTypes.func.isRequired,
+  };
+  UnresolvedBookModal.propTypes = {
+    rawScan: PropTypes.string,
+    onClose: PropTypes.func.isRequired,
+    onQueued: PropTypes.func.isRequired,
+  };
 }

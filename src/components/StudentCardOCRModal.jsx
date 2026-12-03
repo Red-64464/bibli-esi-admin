@@ -1,5 +1,5 @@
+import PropTypes from "prop-types";
 import MotionOverlay from "./MotionOverlay";
-/* eslint-disable react/prop-types */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BrowserMultiFormatReader } from "@zxing/browser";
 import { createWorker, PSM } from "tesseract.js";
@@ -253,4 +253,11 @@ export default function StudentCardOCRModal({ onClose, onComplete }) {
       </div>
     </MotionOverlay>
   );
+}
+
+if (import.meta.env.DEV) {
+  StudentCardOCRModal.propTypes = {
+    onClose: PropTypes.func.isRequired,
+    onComplete: PropTypes.func.isRequired,
+  };
 }

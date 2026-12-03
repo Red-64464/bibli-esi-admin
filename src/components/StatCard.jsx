@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 export default function StatCard({
   icon: Icon,
   label,
@@ -30,4 +31,15 @@ export default function StatCard({
       )}
     </Card>
   );
+}
+
+if (import.meta.env.DEV) {
+  StatCard.propTypes = {
+    icon: PropTypes.elementType.isRequired,
+    label: PropTypes.string.isRequired,
+    value: PropTypes.node.isRequired,
+    color: PropTypes.string,
+    onClick: PropTypes.func,
+    active: PropTypes.bool,
+  };
 }

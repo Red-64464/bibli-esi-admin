@@ -326,7 +326,7 @@ export default function Historique() {
               <p className="text-2xl font-bold text-biblio-text">
                 {statsToday ?? "—"}
               </p>
-              <p className="text-xs text-biblio-muted">actions aujourd'hui</p>
+              <p className="text-xs text-biblio-muted">actions aujourd&apos;hui</p>
             </div>
           </div>
           <div className="bg-biblio-card border border-white/10 rounded-xl p-4 flex items-center gap-3">
@@ -436,7 +436,7 @@ export default function Historique() {
       ) : logs.length === 0 ? (
         <div className="text-center py-16 text-biblio-muted">
           <History className="w-10 h-10 mx-auto mb-3 opacity-30" />
-          <p>Aucune entrée dans l'historique.</p>
+          <p>Aucune entrée dans l&apos;historique.</p>
           {(filter !== ALL_FILTER || dateDebut || dateFin || userFilter) && (
             <button
               onClick={() => {

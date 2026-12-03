@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import MotionOverlay from "./MotionOverlay";
 import { X, AlertTriangle } from "lucide-react";
 
@@ -73,4 +74,14 @@ export default function ConfirmModal({
       </div>
     </MotionOverlay>
   );
+}
+
+if (import.meta.env.DEV) {
+  ConfirmModal.propTypes = {
+    title: PropTypes.string,
+    message: PropTypes.node,
+    onConfirm: PropTypes.func.isRequired,
+    onCancel: PropTypes.func.isRequired,
+    danger: PropTypes.bool,
+  };
 }

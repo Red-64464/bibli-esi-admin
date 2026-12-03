@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { createContext, useContext, useEffect, useState } from "react";
 
 const ThemeContext = createContext(null);
@@ -34,3 +35,7 @@ export function ThemeProvider({ children }) {
 }
 
 export const useTheme = () => useContext(ThemeContext);
+
+if (import.meta.env.DEV) {
+  ThemeProvider.propTypes = { children: PropTypes.node.isRequired };
+}

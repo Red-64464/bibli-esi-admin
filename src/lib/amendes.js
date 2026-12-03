@@ -64,7 +64,7 @@ export async function annulerAmende(amendeId) {
 export async function getAmendesEtudiant(etudiantId) {
   const { data, error } = await supabase
     .from("bibli_amendes")
-    .select("*, prets(bibli_livres(titre))")
+    .select("*, prets:bibli_prets(livres:bibli_livres(titre))")
     .eq("etudiant_id", etudiantId)
     .order("date_creation", { ascending: false });
   if (error) throw error;
@@ -98,7 +98,7 @@ export async function isEtudiantBloque(etudiantId) {
 export async function getAllAmendesImpayees() {
   const { data, error } = await supabase
     .from("bibli_amendes")
-    .select("*, bibli_etudiants(nom, prenom, email), prets(bibli_livres(titre))")
+    .select("*, bibli_etudiants(nom, prenom, email), prets:bibli_prets(livres:bibli_livres(titre))")
     .eq("statut", "impayee")
     .order("date_creation", { ascending: false });
   if (error) throw error;

@@ -1,6 +1,7 @@
+import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
 import { getSettings, saveSettings } from "../lib/settings";
@@ -13,12 +14,10 @@ import {
   Save,
   Loader2,
   CheckCircle,
-  Info,
   CalendarCheck,
   RefreshCw,
   Send,
   CalendarClock,
-  ClipboardCheck,
   PenLine,
   X,
   Search,
@@ -61,7 +60,9 @@ function Toggle({ checked, onChange, label, description }) {
 }
 
 export default function Notifications() {
-  const [settings, setSettings] = useState(null);
+  const [storedSettings, setStoredSettings] = useState(null);
+  const [draft, setDraft] = useState({});
+  const settings = { ...storedSettings, ...draft };
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -87,28 +88,7 @@ export default function Notifications() {
   const [composerSent, setComposerSent] = useState(false);
   const [composerError, setComposerError] = useState("");
 
-  useEffect(() => {
-    loadAll();
-  }, []);
-  useRealtimeTables(["bibli_settings", "bibli_prets", "bibli_etudiants"], () => loadAll());
-
-  const loadAll = async () => {
-    try {
-      setLoading(true);
-      const s = await getSettings();
-      setSettings(s);
-      await Promise.all([
-        loadTodayReminders(),
-        loadPreview(parseInt(s.reminder_days_before, 10) || 3),
-      ]);
-    } catch (err) {
-      setError("Impossible de charger les paramètres : " + err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const loadTodayReminders = async () => {
+  const loadTodayReminders = useCallback(async () => {
     try {
       setTodayLoading(true);
       const todayStr = localDateKey();
@@ -125,9 +105,9 @@ export default function Notifications() {
     } finally {
       setTodayLoading(false);
     }
-  };
+  }, []);
 
-  const loadPreview = async (daysBefore) => {
+  const loadPreview = useCallback(async (daysBefore) => {
     try {
       setPreviewLoading(true);
       const today = new Date();
@@ -165,7 +145,25 @@ export default function Notifications() {
     } finally {
       setPreviewLoading(false);
     }
-  };
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const s = await getSettings();
+      setStoredSettings(s);
+      await Promise.all([
+        loadTodayReminders(),
+        loadPreview(parseInt(s.reminder_days_before, 10) || 3),
+      ]);
+    } catch (err) {
+      setError("Impossible de charger les paramètres : " + err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [loadTodayReminders, loadPreview]);
+
+  useEffect(() => { loadAll(); }, [loadAll]);
+  useRealtimeTables(["bibli_settings", "bibli_prets", "bibli_etudiants", "bibli_livres"], loadAll);
 
   const handleSave = async () => {
     try {
@@ -175,9 +173,11 @@ export default function Notifications() {
       if (!Number.isInteger(reminderDays) || reminderDays < 1 || reminderDays > 30) {
         throw new Error("Le délai doit être un nombre entier entre 1 et 30 jours.");
       }
-      const nextSettings = { ...settings, reminder_days_before: String(reminderDays) };
-      setSettings(nextSettings);
-      await saveSettings(nextSettings);
+      const changed = { ...draft };
+      if ("reminder_days_before" in changed) changed.reminder_days_before = String(reminderDays);
+      await saveSettings(changed);
+      setStoredSettings(previous => ({ ...previous, ...changed }));
+      setDraft(current => Object.fromEntries(Object.entries(current).filter(([key, value]) => value !== draft[key])));
       setSaved(true);
       setTimeout(() => setSaved(false), 3000);
       await loadPreview(reminderDays);
@@ -261,7 +261,7 @@ export default function Notifications() {
   };
 
   const set = (key, value) =>
-    setSettings((prev) => ({ ...prev, [key]: value }));
+    setDraft((prev) => ({ ...prev, [key]: value }));
 
   if (loading) {
     return (
@@ -326,7 +326,7 @@ export default function Notifications() {
           </div>
         ) : todayReminders.length === 0 ? (
           <p className="text-center text-biblio-muted text-sm py-4">
-            Aucun rappel programmé pour aujourd'hui.
+            Aucun rappel programmé pour aujourd’hui.
           </p>
         ) : (
           <div className="space-y-2">
@@ -449,7 +449,7 @@ export default function Notifications() {
           </div>
         ) : previewLoans.length === 0 ? (
           <p className="text-center text-biblio-muted text-sm py-4">
-            Aucun prêt ne nécessite de rappel pour l'instant.
+            Aucun prêt ne nécessite de rappel pour l’instant.
           </p>
         ) : (
           <div className="space-y-2">
@@ -541,7 +541,7 @@ export default function Notifications() {
                       <p className="text-xs text-biblio-muted">
                         {composerStudent.email || (
                           <span className="text-biblio-danger">
-                            Pas d'email
+                            Pas d’email
                           </span>
                         )}
                       </p>
@@ -596,7 +596,7 @@ export default function Notifications() {
                             <p className="text-xs text-biblio-muted">
                               {s.email || (
                                 <span className="text-biblio-danger">
-                                  pas d'email
+                                  pas d’email
                                 </span>
                               )}
                             </p>
@@ -640,7 +640,7 @@ export default function Notifications() {
             {!composerStudent?.email && composerStudent && (
               <p className="text-xs text-biblio-danger flex items-center gap-1">
                 <AlertTriangle className="w-3.5 h-3.5" />
-                Cet étudiant n'a pas d'email enregistré. Ajoutez-en un dans sa
+                Cet étudiant n’a pas d’email enregistré. Ajoutez-en un dans sa
                 fiche.
               </p>
             )}
@@ -690,4 +690,13 @@ export default function Notifications() {
       )}</AnimatePresence>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  Toggle.propTypes = {
+    checked: PropTypes.bool.isRequired,
+    onChange: PropTypes.func.isRequired,
+    label: PropTypes.string.isRequired,
+    description: PropTypes.string,
+  };
 }

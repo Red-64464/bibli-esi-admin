@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { Component, lazy, Suspense, useEffect, useRef } from "react";
 import { Routes, Route, Navigate, useLocation, useNavigationType } from "react-router-dom";
 import { AnimatePresence, useIsPresent } from "motion/react";
@@ -218,3 +219,13 @@ function App() {
 }
 
 export default App;
+
+if (import.meta.env.DEV) {
+  AppErrorBoundary.propTypes = { children: PropTypes.node.isRequired };
+  RouteContent.propTypes = {
+    pathname: PropTypes.string.isRequired,
+    navigationType: PropTypes.string.isRequired,
+    children: PropTypes.node.isRequired,
+  };
+  AnimatedPages.propTypes = { children: PropTypes.node.isRequired };
+}

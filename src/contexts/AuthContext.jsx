@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { createContext, useContext, useEffect, useState } from "react";
 import { supabase } from "../lib/supabase";
 
@@ -5,50 +6,46 @@ const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [session, setSession] = useState(undefined);
-
-  const loadProfile = async (authUser) => {
-    if (!authUser) {
-      setSession(null);
-      return;
-    }
-    const { data, error } = await supabase
-      .from("bibli_profiles")
-      .select("id, username, display_name, email, role, permissions")
-      .eq("id", authUser.id)
-      .maybeSingle();
-    if (error || !data) {
-      await supabase.auth.signOut();
-      setSession(null);
-      return;
-    }
-    setSession({ ...data, username: data.username || authUser.email, permissions: data.permissions || {} });
-  };
+  const [profileError, setProfileError] = useState("");
 
   useEffect(() => {
-    let active = true;
-    supabase.auth.getSession().then(async ({ data: { session: authSession } }) => {
-      if (!active) return;
-      if (authSession?.user) { await loadProfile(authSession.user); return; }
-      try {
-        const response = await fetch('/direct-access.json', { cache: 'no-store' });
-        if (!response.ok) { setSession(null); return; }
-        const config = await response.json();
-        if (!config.email || !config.password) { setSession(null); return; }
-        const { data, error } = await supabase.auth.signInWithPassword(config);
-        if (error || !data.user) { setSession(null); return; }
-        if (active) await loadProfile(data.user);
-      } catch { if (active) setSession(null); }
-    });
-    const { data: subscription } = supabase.auth.onAuthStateChange((_event, authSession) => {
-      if (active) loadProfile(authSession?.user ?? null);
+    let revision = 0;
+    let timer;
+    const { data: subscription } = supabase.auth.onAuthStateChange((event, authSession) => {
+      if (event === "TOKEN_REFRESHED") return;
+      const current = ++revision;
+      clearTimeout(timer);
+      const user = authSession?.user;
+      if (!user) {
+        setSession(null);
+        return;
+      }
+      // Laisse Supabase libérer son verrou d'authentification avant la lecture du profil.
+      timer = setTimeout(async () => {
+        const { data, error } = await supabase.from("bibli_profiles")
+          .select("id, username, display_name, email, role, permissions")
+          .eq("id", user.id)
+          .maybeSingle();
+        if (revision !== current) return;
+        if (error || !data) {
+          setProfileError(error ? "Impossible de charger votre profil. Réessayez la connexion." : "Ce compte ne dispose pas d’un accès administrateur.");
+          setSession(null);
+          if (!error) await supabase.auth.signOut({ scope: "local" });
+          return;
+        }
+        setProfileError("");
+        setSession({ ...data, username: data.username || user.email, permissions: data.permissions || {} });
+      }, 0);
     });
     return () => {
-      active = false;
+      revision++;
+      clearTimeout(timer);
       subscription.subscription.unsubscribe();
     };
   }, []);
 
   const signIn = async (identifier, password) => {
+    setProfileError("");
     const localUsernameLogin =
       import.meta.env.DEV && import.meta.env.VITE_AUTH_LOGIN_MODE === "username";
     const username = identifier.trim();
@@ -58,9 +55,8 @@ export function AuthProvider({ children }) {
     const email = localUsernameLogin
       ? `${username.toLowerCase()}@local.bibliesi.test`
       : username;
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+    const { error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) throw new Error("E-mail ou mot de passe incorrect.");
-    await loadProfile(data.user);
   };
 
   const signOut = async () => {
@@ -68,7 +64,11 @@ export function AuthProvider({ children }) {
     setSession(null);
   };
 
-  return <AuthContext.Provider value={{ session, signIn, signOut }}>{children}</AuthContext.Provider>;
+  return <AuthContext.Provider value={{ session, profileError, signIn, signOut }}>{children}</AuthContext.Provider>;
 }
 
 export const useAuth = () => useContext(AuthContext);
+
+if (import.meta.env.DEV) {
+  AuthProvider.propTypes = { children: PropTypes.node.isRequired };
+}

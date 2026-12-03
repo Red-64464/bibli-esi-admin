@@ -1,3 +1,5 @@
+import PropTypes from "prop-types";
+import { loanType } from "../lib/catalogPropTypes";
 import { Eye, Pencil, RotateCcw, Printer } from "lucide-react";
 import { getPretStatut, joursRetard, formatDate } from "../lib/utils";
 import { printFichePret } from "../lib/print";
@@ -175,4 +177,15 @@ export default function PretRow({ pret, onReturn, onEdit, onView }) {
       </td>
     </tr>
   );
+}
+
+if (import.meta.env.DEV) {
+  StatusBadge.propTypes = { statut: PropTypes.string.isRequired, pret: loanType.isRequired };
+  PretCard.propTypes = {
+    pret: loanType.isRequired,
+    onReturn: PropTypes.func.isRequired,
+    onEdit: PropTypes.func.isRequired,
+    onView: PropTypes.func.isRequired,
+  };
+  PretRow.propTypes = PretCard.propTypes;
 }

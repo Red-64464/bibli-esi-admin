@@ -328,6 +328,8 @@ export default function Prets() {
         e.id === cleaned,
     );
     if (found) {
+      setError("");
+      setStudentSearch("");
       setForm((f) => ({ ...f, etudiant_id: found.id }));
     } else {
       setError(`Aucun étudiant trouvé pour le code scanné: ${cleaned}`);
@@ -829,6 +831,7 @@ export default function Prets() {
 
       {showStudentScanner && (
         <ISBNScanner
+          mode="qr"
           onScan={handleStudentScan}
           onClose={() => setShowStudentScanner(false)}
         />

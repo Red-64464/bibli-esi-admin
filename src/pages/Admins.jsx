@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
 import { useState, useEffect } from "react";
 import { supabase } from "../lib/supabase";
@@ -678,7 +679,7 @@ export default function Admins() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="text-xs font-medium text-biblio-muted block mb-1">
-                Nom d'utilisateur *
+                Nom d&apos;utilisateur *
               </label>
               <input
                 type="text"
@@ -903,10 +904,12 @@ export default function Admins() {
                         setChangeProfileId(null);
                         setChangeNotificationsId(null);
                         if (opening) {
-                          setEditPerms({
+                          const currentPermissions = {
                             ...DEFAULT_PERMISSIONS,
                             ...(admin.permissions || {}),
-                          });
+                          };
+                          setOriginalPerms(currentPermissions);
+                          setEditPerms({ ...currentPermissions });
                         }
                         setError("");
                       }}
@@ -957,7 +960,7 @@ export default function Admins() {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="text-xs font-medium text-biblio-muted block mb-1">
-                        Nom d'utilisateur (login) *
+                        Nom d&apos;utilisateur (login) *
                       </label>
                       <input
                         type="text"
@@ -1205,4 +1208,16 @@ export default function Admins() {
       )}
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  PasswordInput.propTypes = {
+    value: PropTypes.string.isRequired,
+    onChange: PropTypes.func.isRequired,
+    placeholder: PropTypes.string,
+  };
+  PermissionsGrid.propTypes = {
+    permissions: PropTypes.objectOf(PropTypes.bool).isRequired,
+    onChange: PropTypes.func.isRequired,
+  };
 }

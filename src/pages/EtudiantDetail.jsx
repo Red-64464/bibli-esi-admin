@@ -1,4 +1,5 @@
-import { useState, useEffect } from "react";
+import PropTypes from "prop-types";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
@@ -51,12 +52,10 @@ export default function EtudiantDetail() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  useEffect(() => {
-    fetchData();
-  }, [id]);
-  useRealtimeTables(["bibli_etudiants", "bibli_prets", "bibli_amendes"], () => fetchData());
-
-  const fetchData = async () => {
+  const lastRequest = useRef(null);
+  const fetchData = useCallback(async () => {
+    const request = Symbol();
+    lastRequest.current = request;
     try {
       setLoading(true);
       const [etudRes, pretsRes] = await Promise.all([
@@ -67,6 +66,7 @@ export default function EtudiantDetail() {
           .eq("etudiant_id", id)
           .order("date_pret", { ascending: false }),
       ]);
+      if (request !== lastRequest.current) return;
       if (etudRes.error) throw etudRes.error;
       if (pretsRes.error) throw pretsRes.error;
       setEtudiant(etudRes.data);
@@ -74,16 +74,22 @@ export default function EtudiantDetail() {
       // Charger amendes (silencieux si table n'existe pas encore)
       try {
         const am = await getAmendesEtudiant(id);
-        setAmendes(am);
+        if (request === lastRequest.current) setAmendes(am);
       } catch {
         // table amendes peut ne pas encore exister
       }
     } catch (err) {
-      setError("Impossible de charger le profil : " + err.message);
+      if (request === lastRequest.current) setError("Impossible de charger le profil : " + err.message);
     } finally {
-      setLoading(false);
+      if (request === lastRequest.current) setLoading(false);
     }
-  };
+  }, [id]);
+
+  useEffect(() => {
+    fetchData();
+    return () => { lastRequest.current = null; };
+  }, [fetchData]);
+  useRealtimeTables(["bibli_etudiants", "bibli_prets", "bibli_amendes", "bibli_livres"], fetchData);
 
   const handlePayerAmende = async (amendeId) => {
     try {
@@ -424,4 +430,8 @@ export default function EtudiantDetail() {
       </div>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  StatusBadge.propTypes = { statut: PropTypes.string.isRequired };
 }

@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { forwardRef } from "react";
 import { createPortal } from "react-dom";
 import { useIsPresent } from "motion/react";
@@ -22,3 +23,7 @@ const MotionOverlay = forwardRef(function MotionOverlay({ children, ...props }, 
 });
 
 export default MotionOverlay;
+
+if (import.meta.env.DEV) {
+  MotionOverlay.propTypes = { children: PropTypes.node.isRequired };
+}

@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { createContext, useContext } from "react";
 import { useAuth } from "./AuthContext";
 
@@ -59,3 +60,7 @@ export const usePermissions = () => {
     throw new Error("usePermissions must be used inside <PermissionsProvider>");
   return ctx;
 };
+
+if (import.meta.env.DEV) {
+  PermissionsProvider.propTypes = { children: PropTypes.node.isRequired };
+}

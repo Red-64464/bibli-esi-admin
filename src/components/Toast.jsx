@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { useEffect } from "react";
 import { CheckCircle, XCircle, AlertTriangle, X } from "lucide-react";
 import { AnimatePresence } from "motion/react";
@@ -60,4 +61,17 @@ export function ToastContainer({ toasts, onClose }) {
       </AnimatePresence>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  Toast.propTypes = {
+    id: PropTypes.number.isRequired,
+    type: PropTypes.string,
+    message: PropTypes.node.isRequired,
+    onClose: PropTypes.func.isRequired,
+  };
+  ToastContainer.propTypes = {
+    toasts: PropTypes.arrayOf(PropTypes.shape({ id: PropTypes.number.isRequired, message: PropTypes.node, type: PropTypes.string })).isRequired,
+    onClose: PropTypes.func.isRequired,
+  };
 }

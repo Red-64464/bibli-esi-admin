@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useSearchParams, Link } from "react-router-dom";
 import { supabase } from "../lib/supabase";
@@ -263,4 +264,13 @@ function ResultSection({ label, icon: Icon, count, children }) {
       <div data-motion-results className="divide-y divide-white/5">{children}</div>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  ResultSection.propTypes = {
+    label: PropTypes.string.isRequired,
+    icon: PropTypes.elementType.isRequired,
+    count: PropTypes.number.isRequired,
+    children: PropTypes.node.isRequired,
+  };
 }

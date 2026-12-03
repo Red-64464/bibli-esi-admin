@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
 import { useState, useEffect, useRef } from "react";
 import {
@@ -135,6 +136,8 @@ export default function Parametres() {
   const [testSent, setTestSent] = useState(false);
   const [testError, setTestError] = useState("");
   const [dirty, setDirty] = useState(false);
+  const editing = useRef(false);
+  editing.current = dirty || saving;
   const [customHours, setCustomHours] = useState({ debut: "08:00", fin: "10:00" });
   useEffect(() => {
     getSettings()
@@ -156,8 +159,9 @@ export default function Parametres() {
   }, []);
 
   useRealtimeTables(["bibli_settings"], () => {
-    if (saving) return;
+    if (editing.current) return;
     getSettings().then((next) => {
+      if (editing.current) return;
       setForm(next);
       originalFormRef.current = { ...next };
       setDirty(false);
@@ -249,8 +253,6 @@ export default function Parametres() {
         ...form,
         library_hours: JSON.stringify(hours),
       };
-      await saveSettings(payload);
-
       // Construire une description détaillée des changements
       const orig = originalFormRef.current || {};
       const changed = Object.keys(SETTING_DEFAULTS).filter((key) => {
@@ -258,6 +260,7 @@ export default function Parametres() {
           return JSON.stringify(hours) !== orig.library_hours;
         return (form[key] ?? "") !== (orig[key] ?? "");
       });
+      await saveSettings(Object.fromEntries(changed.map(key => [key, payload[key]])));
       let description = "Paramètres de la bibliothèque mis à jour";
       if (changed.length > 0) {
         const details = changed.map((k) => {
@@ -269,8 +272,10 @@ export default function Parametres() {
         });
         description = `Paramètres modifiés — ${details.join(" | ")}`;
       }
-      originalFormRef.current = { ...payload };
-      setForm(payload);
+      const latest = await getSettings().catch(() => payload);
+      originalFormRef.current = { ...latest };
+      setForm(latest);
+      try { setHours(JSON.parse(latest.library_hours)); } catch { setHours({ ...DEFAULT_HOURS }); }
       setDirty(false);
 
       await logActivity({
@@ -534,7 +539,7 @@ export default function Parametres() {
               Tester les notifications par e-mail
             </p>
             <p className="text-xs text-biblio-muted mt-0.5">
-              Envoie une confirmation de prêt et un rappel de retard à l'adresse choisie. Vous pouvez saisir un matricule ou une adresse e-mail.
+              Envoie une confirmation de prêt et un rappel de retard à l&apos;adresse choisie. Vous pouvez saisir un matricule ou une adresse e-mail.
             </p>
           </div>
           <Field label="Adresse e-mail ou matricule de test">
@@ -765,4 +770,23 @@ export default function Parametres() {
       </AnimatePresence>
     </form>
   );
+}
+
+if (import.meta.env.DEV) {
+  Section.propTypes = {
+    icon: PropTypes.elementType.isRequired,
+    title: PropTypes.string.isRequired,
+    children: PropTypes.node.isRequired,
+  };
+  Field.propTypes = {
+    label: PropTypes.string.isRequired,
+    hint: PropTypes.string,
+    children: PropTypes.node.isRequired,
+  };
+  Toggle.propTypes = {
+    checked: PropTypes.bool.isRequired,
+    onChange: PropTypes.func.isRequired,
+    label: PropTypes.string.isRequired,
+    description: PropTypes.string,
+  };
 }

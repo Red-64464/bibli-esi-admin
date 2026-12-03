@@ -29,22 +29,17 @@ sudo docker exec -i supabase-db psql -At -U postgres -d postgres <<'SQL'
 select count(*) from auth.users where email = 'admin@bibliesi.local';
 SQL
 
-no_auth=$(curl -sS -o /tmp/send-email-noauth.json -w '%{http_code}' \
-  -X POST 'https://supabase.75.119.140.201.nip.io/functions/v1/send-email' \
+endpoint=https://supabase.75.119.140.201.nip.io/functions/v1/send-email
+no_auth=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$endpoint" \
   -H "apikey: $anon_key" -H 'content-type: application/json' --data '{}')
-login=$(curl -sS -o /tmp/send-email-login.json -w '%{http_code}' \
-  -X POST 'https://supabase.75.119.140.201.nip.io/auth/v1/token?grant_type=password' \
-  -H "apikey: $anon_key" -H 'content-type: application/json' \
-  --data '{"email":"admin@bibliesi.local","password":"admin 123"}')
-access_token=$(grep -o '"access_token":"[^"]*"' /tmp/send-email-login.json | head -n1 | cut -d '"' -f4 || true)
-if [[ -n "$access_token" ]]; then
-  authenticated=$(curl -sS -o /tmp/send-email-auth.json -w '%{http_code}' \
-    -X POST 'https://supabase.75.119.140.201.nip.io/functions/v1/send-email' \
-    -H "apikey: $anon_key" -H "authorization: Bearer $access_token" \
+printf 'send_email_no_auth=%s\n' "$no_auth"
+case "$no_auth" in 401|403) ;; *) exit 1 ;; esac
+
+# An operator can supply a short-lived access token to check input validation.
+if [[ -n "${BIBLIESI_TEST_ACCESS_TOKEN:-}" ]]; then
+  authenticated=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$endpoint" \
+    -H "apikey: $anon_key" -H "authorization: Bearer $BIBLIESI_TEST_ACCESS_TOKEN" \
     -H 'content-type: application/json' --data '{}')
-else
-  authenticated=not-run
+  printf 'send_email_authenticated_invalid_payload=%s\n' "$authenticated"
+  case "$authenticated" in 400|422) ;; *) exit 1 ;; esac
 fi
-rm -f /tmp/send-email-noauth.json /tmp/send-email-login.json /tmp/send-email-auth.json
-printf 'send_email_no_auth=%s\nsend_email_login=%s\nsend_email_authenticated_invalid_payload=%s\n' \
-  "$no_auth" "$login" "$authenticated"

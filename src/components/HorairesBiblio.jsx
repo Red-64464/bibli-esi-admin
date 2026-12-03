@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { useState, useEffect } from "react";
 import { getSettings, DEFAULT_HOURS } from "../lib/settings";
 import { Clock, AlertOctagon, CheckCircle, XCircle } from "lucide-react";
@@ -90,7 +91,7 @@ export default function HorairesBiblio({ compact = false }) {
     <div className="bg-biblio-card rounded-xl border border-white/10 p-5 space-y-4">
       <div className="flex items-center gap-2">
         <Clock className="w-4 h-4 text-biblio-accent" />
-        <h3 className="text-base font-semibold">Horaires d'ouverture</h3>
+        <h3 className="text-base font-semibold">Horaires d&apos;ouverture</h3>
         <div
           className={`ml-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${
             isClosed
@@ -146,7 +147,7 @@ export default function HorairesBiblio({ compact = false }) {
                   {label}
                   {isToday && (
                     <span className="ml-2 text-xs opacity-70">
-                      (aujourd'hui)
+                      (aujourd&apos;hui)
                     </span>
                   )}
                 </span>
@@ -167,4 +168,8 @@ export default function HorairesBiblio({ compact = false }) {
       </div>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  HorairesBiblio.propTypes = { compact: PropTypes.bool };
 }

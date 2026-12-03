@@ -1,6 +1,8 @@
+import { chartTooltipProps } from "../lib/catalogPropTypes";
 import { useAdminMotion } from "../contexts/MotionContext";
 import { AnimatePresence } from "motion/react";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
+import { readAllRows } from "../lib/readAllRows";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
 import { getPretStatut, joursRetard, formatDate } from "../lib/utils";
@@ -81,6 +83,7 @@ export default function Dashboard() {
   const [periodFilter, setPeriodFilter] = useState("6m");
   const [refreshing, setRefreshing] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
+  const latestRequest = useRef(0);
 
   useEffect(() => {
     fetchDashboard();
@@ -88,44 +91,43 @@ export default function Dashboard() {
   useRealtimeTables(["bibli_livres", "bibli_etudiants", "bibli_prets"], () => fetchDashboard(true));
 
   const fetchDashboard = async (silent = false) => {
+    const request = ++latestRequest.current;
     try {
       if (silent) setRefreshing(true);
       else setLoading(true);
-      const [livresRes, etudRes, pretsRes] = await Promise.all([
-        supabase
-          .from("bibli_livres")
-          .select("*")
-          .order("date_ajout", { ascending: false }),
-        supabase
-          .from("bibli_etudiants")
-          .select("*")
-          .order("date_inscription", { ascending: false }),
-        supabase
-          .from("bibli_prets")
-          .select(
-            "*, livres:bibli_livres(id, titre, isbn, categorie), etudiants:bibli_etudiants(id, nom, prenom, email)",
-          )
-          .order("date_pret", { ascending: false }),
+      const [books, students, loans] = await Promise.all([
+        readAllRows(() => supabase.from("bibli_livres").select(
+          "id,titre,auteur,categorie,emplacement,statut,disponible,nb_exemplaires,couverture_url,date_ajout", { count: "exact" },
+        )),
+        readAllRows(() => supabase.from("bibli_etudiants").select(
+          "id,nom,prenom,email,date_inscription", { count: "exact" },
+        )),
+        readAllRows(() => supabase.from("bibli_prets").select(
+          "id,etudiant_id,date_pret,date_retour_prevue,date_rappel,rendu,statut,livres:bibli_livres(titre),etudiants:bibli_etudiants(nom,prenom,email)", { count: "exact" },
+        )),
       ]);
-      if (livresRes.error) throw livresRes.error;
-      if (etudRes.error) throw etudRes.error;
-      if (pretsRes.error) throw pretsRes.error;
-      setLivres(livresRes.data || []);
-      setEtudiants(etudRes.data || []);
-      setPrets(pretsRes.data || []);
+      if (request !== latestRequest.current) return;
+      const newest = (field) => (a, b) => (b[field] || "").localeCompare(a[field] || "");
+      setLivres(books.sort(newest("date_ajout")));
+      setEtudiants(students.sort(newest("date_inscription")));
+      setPrets(loans.sort(newest("date_pret")));
+      setError("");
       setLastUpdated(new Date());
     } catch (err) {
-      setError("Impossible de charger le tableau de bord : " + err.message);
+      if (request === latestRequest.current) setError("Impossible de charger le tableau de bord : " + err.message);
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (request === latestRequest.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   };
 
   // ---------- Computed Stats ----------
   const pretsEnCours = prets.filter((p) => !p.rendu);
   const retards = pretsEnCours.filter((p) => getPretStatut(p) === "en_retard");
-  const now = new Date();
+  const dayKey = new Date().toDateString();
+  const now = useMemo(() => new Date(dayKey), [dayKey]);
   const pretsCeMois = prets.filter((p) => {
     const d = new Date(p.date_pret);
     return (
@@ -136,9 +138,10 @@ export default function Dashboard() {
     (l) =>
       (l.statut || (l.disponible ? "disponible" : "emprunte")) === "disponible",
   );
+  const totalExemplaires = livres.reduce((total, livre) => total + (livre.nb_exemplaires ?? 1), 0);
   const tauxOccupation =
-    livres.length > 0
-      ? Math.round((pretsEnCours.length / livres.length) * 100)
+    totalExemplaires > 0
+      ? Math.round((pretsEnCours.length / totalExemplaires) * 100)
       : 0;
   const stats = {
     totalLivres: livres.length,
@@ -171,14 +174,14 @@ export default function Dashboard() {
         return ra - rb;
       })
       .slice(0, 5);
-  }, [prets]);
+  }, [prets, now]);
 
   const rappelsDuJour = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
     return prets.filter(
       (p) => !p.rendu && p.date_rappel && p.date_rappel.slice(0, 10) === today,
     );
-  }, [prets]);
+  }, [prets, now]);
 
   // ---------- Chart Data (period-filtered) ----------
   const chartData = useMemo(() => {
@@ -251,7 +254,7 @@ export default function Dashboard() {
       d = new Date(d.getFullYear(), d.getMonth() + 1, 1);
     }
     return result;
-  }, [prets, periodFilter]);
+  }, [prets, periodFilter, now]);
 
   const topLivresMap = {};
   prets.forEach((p) => {
@@ -324,7 +327,9 @@ export default function Dashboard() {
     try {
       const filename = `${exportType}_${new Date().toISOString().slice(0, 10)}`;
       if (exportType === "bibli_livres") {
-        const { data } = await supabase.from("bibli_livres").select("*");
+        const data = await readAllRows(() => supabase.from("bibli_livres").select(
+          "id,isbn,titre,auteur,editeur,annee,langue,categorie,statut,disponible,emplacement,nb_exemplaires,date_ajout", { count: "exact" },
+        ));
         const rows = (data || []).map((l) => ({
           ISBN: l.isbn,
           Titre: l.titre,
@@ -342,10 +347,10 @@ export default function Dashboard() {
         else if (format === "excel") exportExcel(rows, filename, "Livres");
         else exportJSON(rows, filename);
       } else {
-        const { data } = await supabase
+        const data = await readAllRows(() => supabase
           .from("bibli_prets")
-          .select("*, livres:bibli_livres(titre, isbn), etudiants:bibli_etudiants(nom, prenom, email)")
-          .eq("rendu", false);
+          .select("id,date_pret,date_retour_prevue,notes,statut,rendu,livres:bibli_livres(titre,isbn),etudiants:bibli_etudiants(nom,prenom,email)", { count: "exact" })
+          .eq("rendu", false));
         const rows = (data || []).map((p) => ({
           Livre: livreOf(p)?.titre || "",
           ISBN: livreOf(p)?.isbn || "",
@@ -797,7 +802,7 @@ export default function Dashboard() {
             Tableau de bord
           </h1>
           <p className="text-biblio-muted mt-1">
-            Vue d'ensemble de la bibliotheque
+            Vue d&apos;ensemble de la bibliotheque
           </p>
         </div>
         <div className="flex gap-3">
@@ -1158,4 +1163,8 @@ export default function Dashboard() {
       </AnimatePresence>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  DarkTooltip.propTypes = chartTooltipProps;
 }

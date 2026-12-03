@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { Navigate } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
 import { Loader2 } from "lucide-react";
@@ -18,4 +19,8 @@ export default function ProtectedRoute({ children }) {
   if (!session) return <Navigate to="/login" replace />;
 
   return children;
+}
+
+if (import.meta.env.DEV) {
+  ProtectedRoute.propTypes = { children: PropTypes.node.isRequired };
 }

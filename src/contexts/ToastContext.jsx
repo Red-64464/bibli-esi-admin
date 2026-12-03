@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { createContext, useCallback, useContext, useState } from "react";
 import { ToastContainer } from "../components/Toast";
 
@@ -36,3 +37,7 @@ export const useToast = () => {
   if (!ctx) throw new Error("useToast must be used inside <ToastProvider>");
   return ctx;
 };
+
+if (import.meta.env.DEV) {
+  ToastProvider.propTypes = { children: PropTypes.node.isRequired };
+}

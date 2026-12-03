@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { useState, useEffect } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { AnimatePresence } from "motion/react";
@@ -145,7 +146,9 @@ export default function Layout({ children }) {
         setOverdueCount(overdue.length);
         setOverdueList(overdue.slice(0, 5));
       }
-    } catch {}
+    } catch {
+      // Hors ligne, conserver le dernier décompte jusqu’à la prochaine synchronisation.
+    }
   });
 
   // Appliquer la couleur d'accentuation sauvegardée au démarrage
@@ -303,13 +306,13 @@ export default function Layout({ children }) {
           >
             Réduire les animations
           </button>
-          {session?.username !== "acces-direct" && <button
+          <button
             onClick={signOut}
             className="w-full flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium text-biblio-muted hover:bg-biblio-danger/10 hover:text-biblio-danger transition-colors"
           >
             <LogOut className="w-5 h-5" />
             Déconnexion
-          </button>}
+          </button>
         </div>
       </aside>
 
@@ -441,4 +444,8 @@ export default function Layout({ children }) {
       </div>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  Layout.propTypes = { children: PropTypes.node.isRequired };
 }

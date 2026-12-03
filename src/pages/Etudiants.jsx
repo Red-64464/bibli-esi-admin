@@ -1,3 +1,5 @@
+import PropTypes from "prop-types";
+import { customFieldType } from "../lib/catalogPropTypes";
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
@@ -947,4 +949,15 @@ export default function Etudiants() {
       </AnimatePresence>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  CustomFieldsEditor.propTypes = {
+    fields: PropTypes.arrayOf(customFieldType).isRequired,
+    onChange: PropTypes.func.isRequired,
+  };
+  ImportCSVModal.propTypes = {
+    onClose: PropTypes.func.isRequired,
+    onImported: PropTypes.func.isRequired,
+  };
 }

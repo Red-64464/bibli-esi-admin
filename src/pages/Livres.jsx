@@ -1,6 +1,7 @@
+import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import Papa from "papaparse";
 import { supabase } from "../lib/supabase";
@@ -344,22 +345,20 @@ export default function Livres() {
   };
 
   useEffect(() => {
-    fetchLivres();
-  }, [recherche, filtreStatut, filtreCategorie, activeShelf, vue, tri, page]);
-
-  useEffect(() => {
     fetchBorrowCounts();
     fetchPendingCount();
     fetchCategories();
     fetchShelves();
   }, []);
 
-  useRealtimeTables(["bibli_livres", "bibli_categories", "bibli_prets", "bibli_pending_books"], () => {
-    fetchLivres();
-    fetchBorrowCounts();
-    fetchPendingCount();
-    fetchCategories();
-    fetchShelves();
+  useRealtimeTables(["bibli_livres", "bibli_categories", "bibli_prets", "bibli_pending_books"], (changed) => {
+    if (changed.has("bibli_livres")) {
+      fetchLivres(true);
+      fetchShelves();
+    }
+    if (changed.has("bibli_prets")) fetchBorrowCounts();
+    if (changed.has("bibli_pending_books")) fetchPendingCount();
+    if (changed.has("bibli_categories")) fetchCategories();
   });
 
   // Reset page when filters/search/view change
@@ -367,10 +366,10 @@ export default function Livres() {
     setPage(1);
   }, [recherche, filtreStatut, filtreCategorie, filtreEtagere, vue, tri]);
 
-  const fetchLivres = async () => {
+  const fetchLivres = useCallback(async (background = false) => {
     const request = ++bookRequest.current;
     try {
-      setLoading(true);
+      if (!background) setLoading(true);
       const pageSize = vue === "grille" ? PAGE_SIZE_GRID : PAGE_SIZE_LIST;
       const from = (page - 1) * pageSize;
       const to = from + pageSize - 1;
@@ -430,7 +429,9 @@ export default function Livres() {
     } finally {
       if (request === bookRequest.current) setLoading(false);
     }
-  };
+  }, [recherche, filtreStatut, filtreCategorie, activeShelf, vue, tri, page]);
+
+  useEffect(() => { fetchLivres(); }, [fetchLivres]);
 
   const fetchBorrowCounts = async () => {
     try {
@@ -2395,4 +2396,17 @@ export default function Livres() {
       </AnimatePresence>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  ImageUploadZone.propTypes = {
+    preview: PropTypes.string,
+    onFileChange: PropTypes.func.isRequired,
+    label: PropTypes.string,
+  };
+  Field.propTypes = {
+    label: PropTypes.string.isRequired,
+    children: PropTypes.node.isRequired,
+    col2: PropTypes.bool,
+  };
 }

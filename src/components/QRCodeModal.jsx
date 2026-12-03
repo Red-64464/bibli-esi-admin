@@ -1,3 +1,5 @@
+import PropTypes from "prop-types";
+import { bookType } from "../lib/catalogPropTypes";
 import MotionOverlay from "./MotionOverlay";
 import { useRef } from "react";
 import QRCode from "react-qr-code";
@@ -109,4 +111,8 @@ export default function QRCodeModal({ livre, onClose }) {
       </div>
     </MotionOverlay>
   );
+}
+
+if (import.meta.env.DEV) {
+  QRCodeModal.propTypes = { livre: bookType.isRequired, onClose: PropTypes.func.isRequired };
 }

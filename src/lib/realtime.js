@@ -1,11 +1,10 @@
 import { useEffect, useRef } from "react";
 import { supabase } from "./supabase";
 
-/**
- * Réagit aux changements Supabase sans recharger la page.
- * Un seul canal est ouvert pour la page active et les rafales sont regroupées.
- */
-export function useRealtimeTables(tables, onChange, delay = 250) {
+let subscriptionId = 0;
+
+/** Regroupe les tables modifiées sans repousser le premier rafraîchissement. */
+export function useRealtimeTables(tables, onChange, delay = 80) {
   const callbackRef = useRef(onChange);
   callbackRef.current = onChange;
   const key = [...tables].sort().join("|");
@@ -13,16 +12,42 @@ export function useRealtimeTables(tables, onChange, delay = 250) {
   useEffect(() => {
     const names = key ? key.split("|") : [];
     if (!names.length) return undefined;
-    let timer;
-    const channel = supabase.channel(`live-${key}`);
-    const refresh = (payload) => {
-      clearTimeout(timer);
-      timer = setTimeout(() => callbackRef.current(payload), delay);
+    let active = true;
+    let connected = false;
+    let timer = null;
+    const changed = new Set();
+    const channel = supabase.channel(`live-${++subscriptionId}-${key}`);
+    const schedule = (tablesToRefresh) => {
+      if (!active) return;
+      tablesToRefresh.forEach(table => changed.add(table));
+      if (timer !== null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        const batch = new Set(changed);
+        changed.clear();
+        callbackRef.current(batch);
+      }, delay);
     };
-    names.forEach((table) => channel.on("postgres_changes", { event: "*", schema: "public", table }, refresh));
-    channel.subscribe();
+    names.forEach(table => channel.on("postgres_changes", { event: "*", schema: "public", table }, () => schedule([table])));
+    channel.subscribe(status => {
+      connected = status === "SUBSCRIBED";
+      // Une lecture après chaque connexion couvre aussi les événements manqués hors ligne.
+      if (connected) schedule(names);
+    });
+    const catchUp = () => {
+      if (document.visibilityState === "visible" && navigator.onLine) schedule(names);
+    };
+    const fallback = setInterval(() => {
+      if (!connected) catchUp();
+    }, 30_000);
+    document.addEventListener("visibilitychange", catchUp);
+    window.addEventListener("online", catchUp);
     return () => {
+      active = false;
       clearTimeout(timer);
+      clearInterval(fallback);
+      document.removeEventListener("visibilitychange", catchUp);
+      window.removeEventListener("online", catchUp);
       supabase.removeChannel(channel);
     };
   }, [key, delay]);

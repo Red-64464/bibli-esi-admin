@@ -12,7 +12,7 @@ const downloadBlob = (blob, filename) => {
 };
 
 export const exportCSV = (data, filename) => {
-  const csv = Papa.unparse(data);
+  const csv = Papa.unparse(data, { escapeFormulae: true });
   const blob = new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8;" });
   downloadBlob(blob, filename + ".csv");
 };

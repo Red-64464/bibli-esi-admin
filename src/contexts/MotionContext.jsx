@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { createContext, useContext, useLayoutEffect, useState } from "react";
 import { MotionConfig } from "motion/react";
 
@@ -34,4 +35,8 @@ export function AdminMotionProvider({ children }) {
 
 export function useAdminMotion() {
   return useContext(MotionContext);
+}
+
+if (import.meta.env.DEV) {
+  AdminMotionProvider.propTypes = { children: PropTypes.node.isRequired };
 }

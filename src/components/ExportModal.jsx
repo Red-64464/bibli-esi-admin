@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import MotionOverlay from "./MotionOverlay";
 import { X, FileText, FileCode, Table } from "lucide-react";
 
@@ -11,8 +12,8 @@ const formats = [
   },
   {
     key: "excel",
-    label: "Excel (.xlsx)",
-    desc: "Format natif Microsoft Excel",
+    label: "Excel (.xls)",
+    desc: "Classeur XML pour Microsoft Excel",
     icon: Table,
     color: "text-biblio-accent",
   },
@@ -44,7 +45,7 @@ export default function ExportModal({
         </div>
 
         <p className="text-sm text-biblio-muted">
-          Choisissez le format d'export :
+          Choisissez le format d&apos;export :
         </p>
 
         <div className="space-y-2">
@@ -70,4 +71,12 @@ export default function ExportModal({
       </div>
     </MotionOverlay>
   );
+}
+
+if (import.meta.env.DEV) {
+  ExportModal.propTypes = {
+    title: PropTypes.string,
+    onExport: PropTypes.func.isRequired,
+    onClose: PropTypes.func.isRequired,
+  };
 }

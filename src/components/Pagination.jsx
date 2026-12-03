@@ -1,4 +1,4 @@
-/* eslint-disable react/prop-types */
+import PropTypes from "prop-types";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
 /**
@@ -102,4 +102,12 @@ export default function Pagination({ page, totalPages, onPage }) {
       </button>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  Pagination.propTypes = {
+    page: PropTypes.number.isRequired,
+    totalPages: PropTypes.number.isRequired,
+    onPage: PropTypes.func.isRequired,
+  };
 }

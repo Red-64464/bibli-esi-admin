@@ -1,9 +1,10 @@
+import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "./MotionOverlay";
-/* eslint-disable react/prop-types */
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, BookOpen, Camera, ChevronLeft, ChevronRight, Copy, ExternalLink, ImageOff, Loader2, PlusCircle, Search, Trash2, X } from "lucide-react";
 import { supabase } from "../lib/supabase";
+import { useRealtimeTables } from "../lib/realtime";
 import { usePermissions } from "../contexts/PermissionsContext";
 import ConfirmModal from "./ConfirmModal";
 import Pagination from "./Pagination";
@@ -55,6 +56,8 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
   const [bookToDelete, setBookToDelete] = useState(null);
   const [deletingId, setDeletingId] = useState("");
 
+  useRealtimeTables(["bibli_pending_books"], () => setReloadKey(current => current + 1));
+
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
@@ -79,6 +82,11 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
       if (queryError) {
         setError(queryError.message);
         setLoading(false);
+        return;
+      }
+      const lastPage = Math.max(1, Math.ceil((count || 0) / PAGE_SIZE));
+      if (page > lastPage) {
+        setPage(lastPage);
         return;
       }
       const bucket = supabase.storage.from("bibli-pending-books");
@@ -302,4 +310,19 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
       </AnimatePresence>
     </MotionOverlay>
   );
+}
+
+if (import.meta.env.DEV) {
+  BookPhoto.propTypes = {
+    url: PropTypes.string,
+    label: PropTypes.string.isRequired,
+    onClick: PropTypes.func,
+    onRetry: PropTypes.func,
+    eager: PropTypes.bool,
+  };
+  PendingBooksModal.propTypes = {
+    onClose: PropTypes.func.isRequired,
+    onAdd: PropTypes.func.isRequired,
+    onCreate: PropTypes.func.isRequired,
+  };
 }

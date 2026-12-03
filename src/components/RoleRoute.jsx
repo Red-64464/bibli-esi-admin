@@ -1,3 +1,4 @@
+import PropTypes from "prop-types";
 import { Navigate } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
 
@@ -13,4 +14,11 @@ export default function RoleRoute({ requiredRole, children }) {
   }
 
   return children;
+}
+
+if (import.meta.env.DEV) {
+  RoleRoute.propTypes = {
+    requiredRole: PropTypes.string.isRequired,
+    children: PropTypes.node.isRequired,
+  };
 }

@@ -1,3 +1,5 @@
+import PropTypes from "prop-types";
+import { studentType } from "../lib/catalogPropTypes";
 import { Trash2, BookOpen, Pencil, User, AlertTriangle } from "lucide-react";
 import { Link } from "react-router-dom";
 
@@ -141,4 +143,15 @@ export default function EtudiantCard({
       </div>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  EtudiantCard.propTypes = {
+    etudiant: studentType.isRequired,
+    livresEmpruntes: PropTypes.arrayOf(PropTypes.string),
+    hasRetard: PropTypes.bool,
+    onDelete: PropTypes.func.isRequired,
+    onEdit: PropTypes.func,
+    onNouveauPret: PropTypes.func,
+  };
 }

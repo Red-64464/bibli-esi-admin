@@ -1,3 +1,5 @@
+import PropTypes from "prop-types";
+import { bookType } from "../lib/catalogPropTypes";
 import { Trash2, Pencil, History, QrCode, Copy, Plus, BookOpen } from "lucide-react";
 import { formatShelfLocation } from "../lib/shelfLocation";
 
@@ -148,4 +150,17 @@ export default function LivreCard({
       </div>
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  LivreCard.propTypes = {
+    livre: bookType.isRequired,
+    onDelete: PropTypes.func,
+    onEdit: PropTypes.func,
+    onHistorique: PropTypes.func,
+    onQrCode: PropTypes.func,
+    onDuplicate: PropTypes.func,
+    onCreatePret: PropTypes.func,
+    borrowCount: PropTypes.number,
+  };
 }

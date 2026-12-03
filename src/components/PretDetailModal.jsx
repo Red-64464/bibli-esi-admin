@@ -1,3 +1,5 @@
+import PropTypes from "prop-types";
+import { loanType } from "../lib/catalogPropTypes";
 import MotionOverlay from "./MotionOverlay";
 import { CalendarDays, CircleUserRound, FileText, LibraryBig, Mail, X } from "lucide-react";
 import { formatDate, getPretStatut } from "../lib/utils";
@@ -87,4 +89,13 @@ export default function PretDetailModal({ pret, onClose }) {
       </div>
     </MotionOverlay>
   );
+}
+
+if (import.meta.env.DEV) {
+  Detail.propTypes = {
+    label: PropTypes.string.isRequired,
+    value: PropTypes.node,
+    icon: PropTypes.elementType,
+  };
+  PretDetailModal.propTypes = { pret: loanType, onClose: PropTypes.func.isRequired };
 }

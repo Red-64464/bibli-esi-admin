@@ -1,3 +1,5 @@
+import PropTypes from "prop-types";
+import { chartTooltipProps } from "../lib/catalogPropTypes";
 import { useAdminMotion } from "../contexts/MotionContext";
 import { useState, useEffect, useMemo } from "react";
 import { supabase } from "../lib/supabase";
@@ -356,7 +358,7 @@ export default function Statistiques() {
             Statistiques
           </h1>
           <p className="text-biblio-muted mt-1 text-sm">
-            Aperçu global de l'activité de la bibliothèque.
+            Aperçu global de l&apos;activité de la bibliothèque.
           </p>
         </div>
         <div className="flex gap-2 flex-wrap">
@@ -795,4 +797,10 @@ export default function Statistiques() {
       )}
     </div>
   );
+}
+
+if (import.meta.env.DEV) {
+  DarkTooltip.propTypes = chartTooltipProps;
+  PieTooltip.propTypes = chartTooltipProps;
+  ChartSummary.propTypes = { children: PropTypes.node.isRequired };
 }

@@ -5,7 +5,7 @@ import { useTheme } from "../contexts/ThemeContext";
 import { Loader2, LogIn, Eye, EyeOff } from "lucide-react";
 
 export default function Login() {
-  const { session, signIn } = useAuth();
+  const { session, profileError, signIn } = useAuth();
   const { theme } = useTheme();
   const usernameLogin = import.meta.env.DEV && import.meta.env.VITE_AUTH_LOGIN_MODE === "username";
   const [identifier, setIdentifier] = useState("");
@@ -41,7 +41,7 @@ export default function Login() {
               className="h-16 w-auto object-contain"
             />
             <p className="text-sm text-biblio-muted">
-              Panneau d'administration
+              Panneau d&apos;administration
             </p>
           </div>
 
@@ -51,26 +51,30 @@ export default function Login() {
           {/* Form */}
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-biblio-muted uppercase tracking-wider">
+              <label htmlFor="login-identifier" className="text-xs font-medium text-biblio-muted uppercase tracking-wider">
                 {usernameLogin ? "Nom d’utilisateur" : "E-mail"}
               </label>
               <input
                 type={usernameLogin ? "text" : "email"}
+                id="login-identifier"
+                name="username"
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
                 placeholder={usernameLogin ? "admin" : "admin@exemple.com"}
                 required
-                autoComplete={usernameLogin ? "username" : "email"}
+                autoComplete="username"
                 className="w-full bg-white/5 border border-white/10 rounded-lg px-4 py-3 text-biblio-text placeholder-biblio-muted focus:outline-none focus:ring-2 focus:ring-biblio-accent transition-colors"
               />
             </div>
 
             <div className="space-y-1">
-              <label className="text-xs font-medium text-biblio-muted uppercase tracking-wider">
+              <label htmlFor="login-password" className="text-xs font-medium text-biblio-muted uppercase tracking-wider">
                 Mot de passe
               </label>
               <div className="relative">
                 <input
+                  id="login-password"
+                  name="password"
                   type={showPassword ? "text" : "password"}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -83,7 +87,7 @@ export default function Login() {
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-biblio-muted hover:text-biblio-text transition-colors"
-                  tabIndex={-1}
+                  aria-label={showPassword ? "Masquer le mot de passe" : "Afficher le mot de passe"}
                 >
                   {showPassword ? (
                     <EyeOff className="w-4 h-4" />
@@ -94,9 +98,9 @@ export default function Login() {
               </div>
             </div>
 
-            {error && (
-              <div className="text-biblio-danger text-sm bg-biblio-danger/10 border border-biblio-danger/20 p-3 rounded-lg">
-                {error}
+            {(error || profileError) && (
+              <div role="alert" className="text-biblio-danger text-sm bg-biblio-danger/10 border border-biblio-danger/20 p-3 rounded-lg">
+                {error || profileError}
               </div>
             )}
 
