@@ -1099,7 +1099,7 @@ export default function Admins() {
                     <PasswordInput
                       value={newPwd}
                       onChange={(e) => setNewPwd(e.target.value)}
-                      placeholder="Nouveau mot de passe (min. 6 car.)"
+                      placeholder="Nouveau mot de passe (12 caractères minimum)"
                     />
                   </div>
                   <button
