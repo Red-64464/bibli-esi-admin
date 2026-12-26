@@ -1,5 +1,7 @@
+import { loanSeries } from "../lib/loanMetrics";
+import { libraryDay, loanEndDay, shiftDay } from "../lib/circulation";
 import { chartTooltipProps } from "../lib/catalogPropTypes";
-import { useAdminMotion } from "../contexts/MotionContext";
+import { useAdminMotion } from "../contexts/useAdminMotion";
 import { AnimatePresence } from "motion/react";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { readAllRows } from "../lib/readAllRows";
@@ -103,7 +105,7 @@ export default function Dashboard() {
           "id,nom,prenom,email,date_inscription", { count: "exact" },
         )),
         readAllRows(() => supabase.from("bibli_prets").select(
-          "id,etudiant_id,date_pret,date_retour_prevue,date_rappel,rendu,statut,livres:bibli_livres(titre),etudiants:bibli_etudiants(nom,prenom,email)", { count: "exact" },
+          "id,livre_id,etudiant_id,date_pret,date_retour_prevue,date_rappel,rendu,statut,livres:bibli_livres(titre),etudiants:bibli_etudiants(nom,prenom,email)", { count: "exact" },
         )),
       ]);
       if (request !== latestRequest.current) return;
@@ -126,14 +128,8 @@ export default function Dashboard() {
   // ---------- Computed Stats ----------
   const pretsEnCours = prets.filter((p) => !p.rendu);
   const retards = pretsEnCours.filter((p) => getPretStatut(p) === "en_retard");
-  const dayKey = new Date().toDateString();
-  const now = useMemo(() => new Date(dayKey), [dayKey]);
-  const pretsCeMois = prets.filter((p) => {
-    const d = new Date(p.date_pret);
-    return (
-      d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear()
-    );
-  });
+  const dayKey = libraryDay();
+  const pretsCeMois = prets.filter((p) => p.date_pret?.slice(0, 7) === dayKey.slice(0, 7));
   const livresDisponibles = livres.filter(
     (l) =>
       (l.statut || (l.disponible ? "disponible" : "emprunte")) === "disponible",
@@ -155,122 +151,27 @@ export default function Dashboard() {
 
   // ---------- Prochains retours & rappels ----------
   const prochainsRetours = useMemo(() => {
-    const in3Days = new Date(now.getTime() + 3 * 86400000);
-    return prets
-      .filter((p) => {
-        if (p.rendu) return false;
-        const retourDate = p.date_retour_prevue
-          ? new Date(p.date_retour_prevue)
-          : new Date(new Date(p.date_pret).getTime() + 30 * 86400000);
-        return retourDate >= now && retourDate <= in3Days;
-      })
-      .sort((a, b) => {
-        const ra = a.date_retour_prevue
-          ? new Date(a.date_retour_prevue)
-          : new Date(new Date(a.date_pret).getTime() + 30 * 86400000);
-        const rb = b.date_retour_prevue
-          ? new Date(b.date_retour_prevue)
-          : new Date(new Date(b.date_pret).getTime() + 30 * 86400000);
-        return ra - rb;
-      })
+    const end = shiftDay(dayKey, 3);
+    return prets.filter((p) => !p.rendu && loanEndDay(p) >= dayKey && loanEndDay(p) <= end)
+      .sort((a, b) => loanEndDay(a).localeCompare(loanEndDay(b)))
       .slice(0, 5);
-  }, [prets, now]);
+  }, [prets, dayKey]);
 
-  const rappelsDuJour = useMemo(() => {
-    const today = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
-    return prets.filter(
-      (p) => !p.rendu && p.date_rappel && p.date_rappel.slice(0, 10) === today,
-    );
-  }, [prets, now]);
+  const rappelsDuJour = prets.filter((p) => !p.rendu && p.date_rappel?.slice(0, 10) === dayKey);
+  const chartData = useMemo(() => loanSeries(prets, periodFilter, dayKey)
+    .map(row => ({ label: row.name, count: row.prêts })), [prets, periodFilter, dayKey]);
 
-  // ---------- Chart Data (period-filtered) ----------
-  const chartData = useMemo(() => {
-    if (periodFilter === "7j") {
-      return Array.from({ length: 7 }, (_, i) => {
-        const d = new Date(now);
-        d.setDate(d.getDate() - (6 - i));
-        const label = d.toLocaleDateString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-        });
-        const count = prets.filter((p) => {
-          const dp = new Date(p.date_pret);
-          return dp.toDateString() === d.toDateString();
-        }).length;
-        return { label, count };
-      });
-    }
-    const monthsCount =
-      periodFilter === "1m"
-        ? 1
-        : periodFilter === "3m"
-          ? 3
-          : periodFilter === "6m"
-            ? 6
-            : periodFilter === "1an"
-              ? 12
-              : null;
-    if (monthsCount !== null) {
-      return Array.from({ length: monthsCount }, (_, i) => {
-        const d = new Date(
-          now.getFullYear(),
-          now.getMonth() - (monthsCount - 1 - i),
-          1,
-        );
-        const label = d.toLocaleDateString("fr-FR", {
-          month: "short",
-          year: "2-digit",
-        });
-        const count = prets.filter((p) => {
-          const dp = new Date(p.date_pret);
-          return (
-            dp.getMonth() === d.getMonth() &&
-            dp.getFullYear() === d.getFullYear()
-          );
-        }).length;
-        return { label, count };
-      });
-    }
-    // "tout" — group by month from earliest pret
-    if (!prets.length) return [];
-    const minDate = prets.reduce((min, p) => {
-      const d = new Date(p.date_pret);
-      return d < min ? d : min;
-    }, now);
-    const result = [];
-    let d = new Date(minDate.getFullYear(), minDate.getMonth(), 1);
-    while (d <= now) {
-      const label = d.toLocaleDateString("fr-FR", {
-        month: "short",
-        year: "2-digit",
-      });
-      const year = d.getFullYear();
-      const month = d.getMonth();
-      const count = prets.filter((p) => {
-        const dp = new Date(p.date_pret);
-        return dp.getFullYear() === year && dp.getMonth() === month;
-      }).length;
-      result.push({ label, count });
-      d = new Date(d.getFullYear(), d.getMonth() + 1, 1);
-    }
-    return result;
-  }, [prets, periodFilter, now]);
-
-  const topLivresMap = {};
-  prets.forEach((p) => {
-    const livre = livreOf(p);
-    if (livre?.titre) {
-      const k = livre.titre;
-      topLivresMap[k] = (topLivresMap[k] || 0) + 1;
-    }
-  });
-  const topLivres = Object.entries(topLivresMap)
-    .sort((a, b) => b[1] - a[1])
+  const topLivresMap = new Map();
+  for (const p of prets) {
+    const titre = livreOf(p)?.titre;
+    if (!titre) continue;
+    if (!topLivresMap.has(p.livre_id)) topLivresMap.set(p.livre_id, { id: p.livre_id, titre, count: 0 });
+    topLivresMap.get(p.livre_id).count++;
+  }
+  const topLivres = [...topLivresMap.values()]
+    .sort((a,b) => b.count - a.count)
     .slice(0, 5)
-    .map(([titre, count]) => ({
-      titre: titre.length > 25 ? titre.slice(0, 22) + "..." : titre,
-      count,
-    }));
+    .map(book => ({ ...book, titre: book.titre.length > 25 ? book.titre.slice(0, 22) + "…" : book.titre }));
 
   const categoriesMap = new Map();
   livres.forEach(({ categorie }) => {
@@ -325,7 +226,7 @@ export default function Dashboard() {
   // ---------- Export ----------
   const handleExport = async (format) => {
     try {
-      const filename = `${exportType}_${new Date().toISOString().slice(0, 10)}`;
+      const filename = `${exportType}_${libraryDay()}`;
       if (exportType === "bibli_livres") {
         const data = await readAllRows(() => supabase.from("bibli_livres").select(
           "id,isbn,titre,auteur,editeur,annee,langue,categorie,statut,disponible,emplacement,nb_exemplaires,date_ajout", { count: "exact" },
@@ -339,7 +240,7 @@ export default function Dashboard() {
           Langue: l.langue || "",
           Categorie: l.categorie || "",
           Statut: l.statut || (l.disponible ? "disponible" : "emprunte"),
-          Emplacement: l.emplacement || "",
+          Emplacement: formatShelfLocation(l.emplacement) || "",
           Exemplaires: l.nb_exemplaires || 1,
           "Date ajout": new Date(l.date_ajout).toLocaleDateString("fr-FR"),
         }));
@@ -358,9 +259,9 @@ export default function Dashboard() {
             ? `${etudiantOf(p).prenom} ${etudiantOf(p).nom}`
             : "",
           Email: etudiantOf(p)?.email || "",
-          "Date de pret": new Date(p.date_pret).toLocaleDateString("fr-FR"),
-          "Retour prevu": p.date_retour_prevue
-            ? new Date(p.date_retour_prevue).toLocaleDateString("fr-FR")
+          "Date de prêt": formatDate(p.date_pret),
+          "Retour prévu": p.date_retour_prevue
+            ? formatDate(p.date_retour_prevue)
             : "-",
           Statut: getPretStatut(p),
           Notes: p.notes || "",
@@ -450,7 +351,7 @@ export default function Dashboard() {
               <X className="w-5 h-5" />
             </button>
           </div>
-          <div className="overflow-x-auto">
+          <div tabIndex={0} className="overflow-x-auto">
             <table className="w-full text-left">
               <thead>
                 <tr className="border-b border-white/10">
@@ -510,7 +411,7 @@ export default function Dashboard() {
               </p>
               <div className="space-y-2">
                 {topLivres.map((l, i) => (
-                  <div key={l.titre} className="flex items-center gap-2">
+                  <div key={l.id} className="flex items-center gap-2">
                     <span className="text-xs text-biblio-muted w-4">
                       {i + 1}
                     </span>
@@ -529,7 +430,7 @@ export default function Dashboard() {
             </div>
             <div>
               <p className="text-sm font-medium text-biblio-muted mb-3">
-                Prets en cours
+                Prêts en cours
               </p>
               <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
                 {pretsEnCours.slice(0, 15).map((p) => (
@@ -546,7 +447,7 @@ export default function Dashboard() {
                       </p>
                     </div>
                     <span className="text-xs text-biblio-muted shrink-0 ml-2">
-                      {new Date(p.date_pret).toLocaleDateString("fr-FR")}
+                      {formatDate(p.date_pret)}
                     </span>
                   </div>
                 ))}
@@ -559,7 +460,7 @@ export default function Dashboard() {
         <div className="space-y-5">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold flex items-center gap-2">
-              <Users className="w-5 h-5 text-biblio-accent" /> Etudiants (
+              <Users className="w-5 h-5 text-biblio-accent" /> Étudiants (
               {etudiants.length})
             </h3>
             <button
@@ -629,7 +530,7 @@ export default function Dashboard() {
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold flex items-center gap-2">
-              <AlertTriangle className="w-5 h-5 text-biblio-danger" /> Prets en
+              <AlertTriangle className="w-5 h-5 text-biblio-danger" /> Prêts en
               retard ({retards.length})
             </h3>
             <button
@@ -644,11 +545,11 @@ export default function Dashboard() {
               Aucun pret en retard. Tout est en ordre !
             </p>
           ) : (
-            <div className="overflow-x-auto">
+            <div tabIndex={0} className="overflow-x-auto">
               <table className="w-full text-left">
                 <thead>
                   <tr className="border-b border-white/10">
-                    {["Livre", "Etudiant", "Date pret", "Retour prevu", "Retard"].map(
+                    {["Livre", "Étudiant", "Date de prêt", "Retour prévu", "Retard"].map(
                       (h) => (
                         <th
                           key={h}
@@ -701,7 +602,7 @@ export default function Dashboard() {
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold flex items-center gap-2">
-              <Calendar className="w-5 h-5 text-biblio-accent" /> Prets ce mois
+              <Calendar className="w-5 h-5 text-biblio-accent" /> Prêts ce mois
               ({pretsCeMois.length})
             </h3>
             <button
@@ -716,15 +617,15 @@ export default function Dashboard() {
               Aucun pret ce mois.
             </p>
           ) : (
-            <div className="overflow-x-auto">
+            <div tabIndex={0} className="overflow-x-auto">
               <table className="w-full text-left">
                 <thead>
                   <tr className="border-b border-white/10">
                     {[
                       "Livre",
-                      "Etudiant",
-                      "Date pret",
-                      "Retour prevu",
+                      "Étudiant",
+                      "Date de prêt",
+                      "Retour prévu",
                       "Statut",
                     ].map((h) => (
                       <th
@@ -750,7 +651,7 @@ export default function Dashboard() {
                             : "-"}
                         </td>
                         <td className="px-3 py-2 text-sm text-biblio-muted">
-                          {new Date(p.date_pret).toLocaleDateString("fr-FR")}
+                          {formatDate(p.date_pret)}
                         </td>
                         <td className="px-3 py-2 text-sm text-biblio-muted">
                           {p.date_retour_prevue
@@ -802,7 +703,7 @@ export default function Dashboard() {
             Tableau de bord
           </h1>
           <p className="text-biblio-muted mt-1">
-            Vue d&apos;ensemble de la bibliotheque
+            Vue d&apos;ensemble de la bibliothèque
           </p>
         </div>
         <div className="flex gap-3">
@@ -830,7 +731,7 @@ export default function Dashboard() {
             }}
             className="px-4 py-2 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg text-sm font-medium transition-colors flex items-center gap-2"
           >
-            <Download className="w-4 h-4" /> Export prets
+            <Download className="w-4 h-4" /> Export prêts
           </button>
         </div>
       </div>
@@ -854,7 +755,7 @@ export default function Dashboard() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
         <StatCard
           icon={BookOpen}
-          label="Total livres"
+          label="Titres au catalogue"
           value={stats.totalLivres}
           active={activeCard === "livres"}
           onClick={() =>
@@ -863,7 +764,7 @@ export default function Dashboard() {
         />
         <StatCard
           icon={BookCheck}
-          label="Disponibles"
+          label="Titres disponibles"
           value={stats.livresDisponibles}
           color="text-biblio-success"
           active={activeCard === "disponibles"}
@@ -873,7 +774,7 @@ export default function Dashboard() {
         />
         <StatCard
           icon={BookX}
-          label="Empruntes"
+          label="Exemplaires empruntés"
           value={stats.livresEmpruntes}
           color="text-biblio-warning"
           active={activeCard === "empruntes"}
@@ -889,7 +790,7 @@ export default function Dashboard() {
         />
         <StatCard
           icon={Users}
-          label="Etudiants inscrits"
+          label="Étudiants inscrits"
           value={stats.totalEtudiants}
           active={activeCard === "etudiants"}
           onClick={() =>
@@ -898,7 +799,7 @@ export default function Dashboard() {
         />
         <StatCard
           icon={AlertTriangle}
-          label="Prets en retard"
+          label="Prêts en retard"
           value={stats.pretsEnRetard}
           color="text-biblio-danger"
           active={activeCard === "retards"}
@@ -908,7 +809,7 @@ export default function Dashboard() {
         />
         <StatCard
           icon={Calendar}
-          label="Prets ce mois"
+          label="Prêts ce mois"
           value={stats.pretsCeMois}
           color="text-biblio-accent"
           active={activeCard === "mois"}
@@ -931,6 +832,7 @@ export default function Dashboard() {
               {["7j", "1m", "3m", "6m", "1an", "tout"].map((p) => (
                 <button
                   key={p}
+                  aria-pressed={periodFilter === p}
                   onClick={() => setPeriodFilter(p)}
                   className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${
                     periodFilter === p
@@ -1021,14 +923,14 @@ export default function Dashboard() {
       {retards.length > 0 && !activeCard && (
         <div className="bg-biblio-card rounded-xl border border-white/10 p-6">
           <h2 className="text-base font-semibold mb-4 flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-biblio-danger" /> Prets en
+            <AlertTriangle className="w-4 h-4 text-biblio-danger" /> Prêts en
             retard - Action requise ({retards.length})
           </h2>
-          <div className="overflow-x-auto">
+          <div tabIndex={0} className="overflow-x-auto">
             <table className="w-full text-left">
               <thead>
                 <tr className="border-b border-white/10">
-                  {["Livre", "Etudiant", "Date pret", "Retour prevu", "Retard"].map((h) => (
+                  {["Livre", "Étudiant", "Date de prêt", "Retour prévu", "Retard"].map((h) => (
                     <th
                       key={h}
                       className="px-4 py-2 text-xs font-semibold text-biblio-muted uppercase"
@@ -1155,7 +1057,7 @@ export default function Dashboard() {
       <AnimatePresence>
         {showExportModal && (
           <ExportModal
-            title={`Exporter - ${exportType === "bibli_livres" ? "Catalogue" : "Prets en cours"}`}
+            title={`Exporter - ${exportType === "bibli_livres" ? "Catalogue" : "Prêts en cours"}`}
             onClose={() => setShowExportModal(false)}
             onExport={handleExport}
           />

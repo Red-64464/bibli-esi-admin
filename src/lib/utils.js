@@ -1,5 +1,7 @@
 import { useState, useEffect } from "react";
 
+import { libraryDay } from "./circulation.js";
+
 const DAY = 86_400_000;
 
 // PostgreSQL renvoie des dates civiles. Un prêt à rendre aujourd’hui reste en cours toute la journée.
@@ -7,7 +9,7 @@ function daysPastDue(loan, today) {
   const date = loan.date_retour_prevue || loan.date_pret;
   if (!date) return 0;
   const due = Date.parse(date.slice(0, 10)) + (loan.date_retour_prevue ? 0 : 30 * DAY);
-  const current = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  const current = Date.parse(libraryDay(today));
   return Number.isFinite(due) ? Math.max(0, (current - due) / DAY) : 0;
 }
 
@@ -16,12 +18,8 @@ function daysPastDue(loan, today) {
  * Valeurs possibles : "en_cours" | "en_retard" | "retourné" | "perdu"
  */
 export const getPretStatut = (p, today = new Date()) => {
-  if (p.statut && p.statut !== "en_cours") {
-    // Normalise "retourne" sans accent → "retourné"
-    if (p.statut === "retourne") return "retourné";
-    return p.statut;
-  }
-  if (p.rendu) return "retourné";
+  if (p.statut === "perdu") return "perdu";
+  if (p.rendu || ["retourne", "retourné"].includes(p.statut)) return "retourné";
   return daysPastDue(p, today) > 0 ? "en_retard" : "en_cours";
 };
 
@@ -36,7 +34,7 @@ export const joursRetard = (p, today = new Date()) => daysPastDue(p, today);
  */
 export const formatDate = (dateStr) => {
   if (!dateStr) return "—";
-  return new Date(dateStr).toLocaleDateString("fr-FR");
+  return new Date(dateStr).toLocaleDateString("fr-FR", { timeZone: "Europe/Brussels" });
 };
 
 /**

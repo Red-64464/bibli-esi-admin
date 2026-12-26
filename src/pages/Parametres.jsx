@@ -1,16 +1,15 @@
 import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
-import { useState, useEffect, useRef } from "react";
+import { Children, cloneElement, isValidElement, useId, useState, useEffect, useRef } from "react";
 import {
   getSettings,
   saveSettings,
   SETTING_DEFAULTS,
   DEFAULT_HOURS,
-  applyAccentColor,
 } from "../lib/settings";
 import { logActivity } from "../lib/activityLog";
 import { useRealtimeTables } from "../lib/realtime";
-import { useAuth } from "../contexts/AuthContext";
+import { useAuth } from "../contexts/useAuth";
 import {
   sendEmail,
   buildLoanConfirmationEmail,
@@ -51,12 +50,14 @@ function Section({ icon: Icon, title, children }) {
 }
 
 function Field({ label, hint, children }) {
+  const id = useId();
   return (
     <div>
-      <label className="text-xs font-medium text-biblio-muted block mb-1">
+      <label htmlFor={id} className="text-xs font-medium text-biblio-muted block mb-1">
         {label}
       </label>
-      {children}
+      {Children.map(children, child => isValidElement(child) && child.type === "input"
+        ? cloneElement(child, { id }) : child)}
       {hint && <p className="text-xs text-biblio-muted mt-1">{hint}</p>}
     </div>
   );
@@ -73,6 +74,7 @@ function Toggle({ checked, onChange, label, description }) {
       </div>
       <button
         type="button"
+        role="switch" aria-checked={checked} aria-label={label}
         onClick={() => onChange(!checked)}
         className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-biblio-accent focus:ring-offset-2 focus:ring-offset-biblio-bg ${
           checked ? "bg-biblio-accent" : "bg-white/20"
@@ -121,6 +123,20 @@ const JOURS = [
   { key: "dimanche", label: "Dimanche" },
 ];
 
+function parseHours(value) {
+  try {
+    const data = JSON.parse(value);
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      return Object.fromEntries(JOURS.map(({key}) => {
+        const day = data[key];
+        return [key, typeof day?.ouvert === "boolean" &&
+          typeof day.debut === "string" && typeof day.fin === "string" ? day : DEFAULT_HOURS[key]];
+      }));
+    }
+  } catch { /* Ancien paramètre illisible. */ }
+  return { ...DEFAULT_HOURS };
+}
+
 export default function Parametres() {
   const { session } = useAuth();
   const originalFormRef = useRef(null);
@@ -139,36 +155,25 @@ export default function Parametres() {
   const editing = useRef(false);
   editing.current = dirty || saving;
   const [customHours, setCustomHours] = useState({ debut: "08:00", fin: "10:00" });
-  useEffect(() => {
-    getSettings()
-      .then((s) => {
-        setForm(s);
-        originalFormRef.current = { ...s };
-        setDirty(false);
-        applyAccentColor(s.accent_color);
-        try {
-          setHours(JSON.parse(s.library_hours));
-        } catch {
-          setHours({ ...DEFAULT_HOURS });
-        }
-      })
-      .catch((e) =>
-        setError("Impossible de charger les paramètres : " + e.message),
-      )
-      .finally(() => setLoading(false));
-  }, []);
-
-  useRealtimeTables(["bibli_settings"], () => {
+  const revision = useRef(0);
+  const readSettings = async () => {
     if (editing.current) return;
-    getSettings().then((next) => {
-      if (editing.current) return;
+    const request = ++revision.current;
+    try {
+      const next = await getSettings();
+      if (request !== revision.current || editing.current) return;
       setForm(next);
       originalFormRef.current = { ...next };
-      setDirty(false);
-      applyAccentColor(next.accent_color);
-      try { setHours(JSON.parse(next.library_hours)); } catch { setHours({ ...DEFAULT_HOURS }); }
-    }).catch(() => {});
-  });
+      setError("");
+      setHours(parseHours(next.library_hours));
+    } catch (e) {
+      if (request === revision.current) setError("Impossible de charger les paramètres. " + e.message);
+    } finally {
+      if (request === revision.current) setLoading(false);
+    }
+  };
+  useEffect(() => { readSettings(); }, []);
+  useRealtimeTables(["bibli_settings"], readSettings);
 
   const set = (key, value) => {
     setDirty(true);
@@ -224,7 +229,7 @@ export default function Parametres() {
     if (!Number.isInteger(loanDays) || loanDays < 1 || loanDays > 365) {
       return "La durée de prêt doit être comprise entre 1 et 365 jours.";
     }
-    if (!Number.isInteger(maxBooks) || maxBooks < 0 || maxBooks > 50) {
+    if (!String(form.max_books_per_student ?? "").trim() || !Number.isInteger(maxBooks) || maxBooks < 0 || maxBooks > 50) {
       return "La limite de livres doit être comprise entre 0 et 50.";
     }
     if (!Number.isInteger(reminderDays) || reminderDays < 1 || reminderDays > 30) {
@@ -257,7 +262,7 @@ export default function Parametres() {
       const orig = originalFormRef.current || {};
       const changed = Object.keys(SETTING_DEFAULTS).filter((key) => {
         if (key === "library_hours")
-          return JSON.stringify(hours) !== orig.library_hours;
+          return JSON.stringify(hours) !== JSON.stringify(parseHours(orig.library_hours));
         return (form[key] ?? "") !== (orig[key] ?? "");
       });
       await saveSettings(Object.fromEntries(changed.map(key => [key, payload[key]])));
@@ -275,7 +280,7 @@ export default function Parametres() {
       const latest = await getSettings().catch(() => payload);
       originalFormRef.current = { ...latest };
       setForm(latest);
-      try { setHours(JSON.parse(latest.library_hours)); } catch { setHours({ ...DEFAULT_HOURS }); }
+      setHours(parseHours(latest.library_hours));
       setDirty(false);
 
       await logActivity({
@@ -381,6 +386,13 @@ export default function Parametres() {
         <Loader2 className="w-8 h-8 animate-spin text-biblio-accent" />
       </div>
     );
+  }
+
+  if (!form) {
+    return <div role="alert" className="space-y-4">
+      <p>{error || "Paramètres indisponibles."}</p>
+      <button type="button" onClick={() => window.location.reload()} className="text-biblio-accent">Réessayer</button>
+    </div>;
   }
 
   return (
@@ -639,7 +651,6 @@ export default function Parametres() {
               value={customHours.debut}
               onChange={(e) => setCustomHours((prev) => ({ ...prev, debut: e.target.value }))}
               className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-xs text-biblio-text"
-              style={{ colorScheme: "dark" }}
             />
             <span className="text-xs text-biblio-muted">→</span>
             <input
@@ -648,7 +659,6 @@ export default function Parametres() {
               value={customHours.fin}
               onChange={(e) => setCustomHours((prev) => ({ ...prev, fin: e.target.value }))}
               className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-xs text-biblio-text"
-              style={{ colorScheme: "dark" }}
             />
             <button type="button" onClick={applyCustomHours}
               className="rounded-lg bg-biblio-accent/20 px-3 py-2 text-xs font-medium text-biblio-accent hover:bg-biblio-accent/30 transition-colors">
@@ -672,18 +682,19 @@ export default function Parametres() {
               return (
                 <div
                   key={key}
-                  className={`grid grid-cols-[110px_60px_1fr_16px_1fr] gap-2 items-center rounded-lg px-2 py-1.5 transition-colors ${
+                  className={`grid grid-cols-[minmax(0,1fr)_12px_minmax(0,1fr)] sm:grid-cols-[110px_60px_1fr_16px_1fr] gap-2 items-center rounded-lg px-2 py-1.5 transition-colors ${
                     jour.ouvert ? "bg-white/5" : "opacity-50"
                   }`}
                 >
-                  <span className="text-sm text-biblio-text font-medium">
+                  <span className="col-span-2 sm:col-span-1 text-sm text-biblio-text font-medium">
                     {label}
                   </span>
 
                   {/* Toggle ouvert */}
-                  <div className="flex justify-center">
+                  <div className="flex justify-end sm:justify-center">
                     <button
                       type="button"
+                      role="switch" aria-checked={jour.ouvert} aria-label={"Ouvert le " + label}
                       onClick={() => setHour(key, "ouvert", !jour.ouvert)}
                       className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none ${
                         jour.ouvert ? "bg-biblio-accent" : "bg-white/20"
@@ -700,11 +711,11 @@ export default function Parametres() {
                   {/* Heure début */}
                   <input
                     type="time"
+                    aria-label={"Ouverture le " + label}
                     value={jour.debut}
                     disabled={!jour.ouvert}
                     onChange={(e) => setHour(key, "debut", e.target.value)}
-                    className="bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-biblio-text text-sm focus:outline-none focus:ring-2 focus:ring-biblio-accent w-full disabled:opacity-40 disabled:cursor-not-allowed"
-                    style={{ colorScheme: "dark" }}
+                    className="min-w-0 bg-white/5 border border-white/10 rounded-lg px-1 sm:px-3 py-1.5 text-biblio-text text-sm focus:outline-none focus:ring-2 focus:ring-biblio-accent w-full disabled:opacity-40 disabled:cursor-not-allowed"
                   />
 
                   <span className="text-biblio-muted text-center text-xs">
@@ -714,11 +725,11 @@ export default function Parametres() {
                   {/* Heure fin */}
                   <input
                     type="time"
+                    aria-label={"Fermeture le " + label}
                     value={jour.fin}
                     disabled={!jour.ouvert}
                     onChange={(e) => setHour(key, "fin", e.target.value)}
-                    className="bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-biblio-text text-sm focus:outline-none focus:ring-2 focus:ring-biblio-accent w-full disabled:opacity-40 disabled:cursor-not-allowed"
-                    style={{ colorScheme: "dark" }}
+                    className="min-w-0 bg-white/5 border border-white/10 rounded-lg px-1 sm:px-3 py-1.5 text-biblio-text text-sm focus:outline-none focus:ring-2 focus:ring-biblio-accent w-full disabled:opacity-40 disabled:cursor-not-allowed"
                   />
                 </div>
               );

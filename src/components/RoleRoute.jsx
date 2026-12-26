@@ -1,24 +1,34 @@
 import PropTypes from "prop-types";
-import { Navigate } from "react-router-dom";
-import { useAuth } from "../contexts/AuthContext";
+import { Navigate, Route, Routes } from "react-router-dom";
+import { usePermissions } from "../contexts/usePermissions";
 
-/**
- * Protège une route en vérifiant le rôle de l'utilisateur connecté.
- * Si le rôle ne correspond pas, redirige vers le tableau de bord.
- */
-export default function RoleRoute({ requiredRole, children }) {
-  const { session } = useAuth();
-
-  if (session?.role !== requiredRole) {
-    return <Navigate to="/" replace />;
+// Les routes interdites ne sont jamais montées, même avec une URL directe.
+export default function RoleRoute({ pages, location }) {
+  const { can } = usePermissions();
+  const allowed = pages.filter(({ permission }) => can(permission));
+  if (!allowed.length) {
+    return (
+      <section role="alert" className="p-6 text-biblio-text">
+        <h1 className="text-xl font-semibold">Aucune rubrique accessible</h1>
+        <p className="mt-2">Demandez à un super administrateur de vérifier vos permissions.</p>
+      </section>
+    );
   }
-
-  return children;
+  return (
+    <Routes location={location}>
+      {allowed.map(({ path, page: Page }) => <Route key={path} path={path} element={<Page />} />)}
+      <Route path="*" element={<Navigate to={allowed[0].path} replace />} />
+    </Routes>
+  );
 }
 
 if (import.meta.env.DEV) {
   RoleRoute.propTypes = {
-    requiredRole: PropTypes.string.isRequired,
-    children: PropTypes.node.isRequired,
+    pages: PropTypes.arrayOf(PropTypes.shape({
+      path: PropTypes.string.isRequired,
+      permission: PropTypes.string.isRequired,
+      page: PropTypes.elementType.isRequired,
+    })).isRequired,
+    location: PropTypes.object.isRequired,
   };
 }

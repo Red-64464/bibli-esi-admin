@@ -5,7 +5,7 @@ import {
   getPendingOfflineCount,
   processOfflineQueue,
 } from "../lib/offlineQueue";
-import { useToast } from "../contexts/ToastContext";
+import { useToast } from "../contexts/useToast";
 
 export default function OfflineSyncStatus() {
   const toast = useToast();
@@ -14,7 +14,8 @@ export default function OfflineSyncStatus() {
   const [syncing, setSyncing] = useState(false);
 
   const refreshCount = useCallback(async () => {
-    setCount(await getPendingOfflineCount());
+    try { setCount(await getPendingOfflineCount()); }
+    catch { setCount(null); }
   }, []);
 
   const sync = useCallback(async () => {
@@ -25,6 +26,8 @@ export default function OfflineSyncStatus() {
       await refreshCount();
       if (result.synced > 0) toast.success(`${result.synced} sauvegarde(s) locale(s) synchronisée(s).`);
       if (result.failed > 0) toast.warning(`${result.failed} sauvegarde(s) restent en attente.`);
+    } catch {
+      setCount(null);
     } finally {
       setSyncing(false);
     }
@@ -32,9 +35,11 @@ export default function OfflineSyncStatus() {
 
   useEffect(() => {
     refreshCount();
+    let timer;
     const updateOnline = () => {
+      clearTimeout(timer);
       setOnline(navigator.onLine);
-      if (navigator.onLine) setTimeout(sync, 500);
+      if (navigator.onLine) timer = setTimeout(sync, 500);
     };
     window.addEventListener("online", updateOnline);
     window.addEventListener("offline", updateOnline);
@@ -48,6 +53,7 @@ export default function OfflineSyncStatus() {
       window.removeEventListener("offline", updateOnline);
       window.removeEventListener(OFFLINE_QUEUE_EVENT, refreshCount);
       clearInterval(interval);
+      clearTimeout(timer);
     };
   }, [refreshCount, sync]);
 
@@ -59,11 +65,11 @@ export default function OfflineSyncStatus() {
       onClick={sync}
       disabled={!online || syncing}
       className="flex items-center gap-2 rounded-lg border border-biblio-warning/40 bg-biblio-warning/15 px-3 py-2 text-xs font-medium text-biblio-warning disabled:opacity-70"
-      title={online ? "Synchroniser les sauvegardes locales" : "Hors ligne"}
+      title={count === null ? "Stockage local inaccessible" : online ? "Synchroniser les sauvegardes locales" : "Hors ligne"}
     >
       {syncing ? <RefreshCw className="h-4 w-4 animate-spin" /> : <CloudOff className="h-4 w-4" />}
       <span className="hidden sm:inline">
-        {online ? `${count} en attente` : "Hors ligne"}
+        {count === null ? "Stockage indisponible" : online ? `${count} en attente` : "Hors ligne"}
       </span>
       <span className="sm:hidden">{count || "!"}</span>
     </button>

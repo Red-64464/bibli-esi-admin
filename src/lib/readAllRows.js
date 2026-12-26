@@ -10,6 +10,8 @@ export async function readAllRows(buildQuery) {
     if (error) throw error;
     rows.push(...data);
     if (!data.length || (count !== null && count !== undefined && data.length >= count)) return rows;
-    after = data[data.length - 1].id;
+    const next = data.at(-1)?.id;
+    if (next == null || next === after) throw new Error("Pagination interrompue. Actualisez la liste.");
+    after = next;
   }
 }

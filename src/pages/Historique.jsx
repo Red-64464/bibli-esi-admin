@@ -1,6 +1,10 @@
+import { readAllRows } from "../lib/readAllRows";
+import { useDebounce } from "../lib/utils";
+import { startOfLibraryDay } from "../lib/loanMetrics";
+import { libraryDay, shiftDay } from "../lib/circulation";
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
 import { exportCSV as exportToCSV } from "../lib/exports";
@@ -108,12 +112,6 @@ function timeAgo(dateStr) {
   return new Date(dateStr).toLocaleDateString("fr-FR");
 }
 
-function localDateKey(date = new Date()) {
-  return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
-    .map((part) => String(part).padStart(2, "0"))
-    .join("-");
-}
-
 export default function Historique() {
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -131,27 +129,28 @@ export default function Historique() {
   const [exporting, setExporting] = useState(false);
   const [selectedLog, setSelectedLog] = useState(null);
 
+  const debouncedSearch = useDebounce(search.trim(), 250);
+  const revision = useRef(0);
+  const [appending, setAppending] = useState(false);
   const buildQuery = useCallback(
     (base) => {
       let q = base;
       if (filter !== ALL_FILTER) q = q.eq("action_type", filter);
-      if (search.trim()) q = q.ilike("description", `%${search.trim()}%`);
-      if (dateDebut) q = q.gte("created_at", dateDebut);
-      if (dateFin) {
-        // Use start of next day (exclusive) to include all records on dateFin regardless of time
-        const nextDay = new Date(dateFin);
-        nextDay.setDate(nextDay.getDate() + 1);
-        q = q.lt("created_at", localDateKey(nextDay));
-      }
+      if (debouncedSearch) q = q.ilike("description", "%" + debouncedSearch.replace(/[\\%_]/g, "\\$&") + "%");
+      if (dateDebut) q = q.gte("created_at", startOfLibraryDay(dateDebut));
+      if (dateFin) q = q.lt("created_at", startOfLibraryDay(shiftDay(dateFin, 1)));
       if (userFilter) q = q.eq("user_info", userFilter);
       return q;
     },
-    [filter, search, dateDebut, dateFin, userFilter],
+    [filter, debouncedSearch, dateDebut, dateFin, userFilter],
   );
 
   const fetchLogs = useCallback(
     async (pageNum, append = false) => {
+      const request = ++revision.current;
       try {
+        setError("");
+        setAppending(append);
         if (!append) setLoading(true);
         const from = pageNum * PAGE_SIZE;
         const to = from + PAGE_SIZE - 1;
@@ -160,10 +159,13 @@ export default function Historique() {
           .from("bibli_activity_logs")
           .select("*", { count: "exact" })
           .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
           .range(from, to);
 
         const { data, error: err, count } = await buildQuery(base);
+        if (request !== revision.current) return;
         if (err) throw err;
+        setPage(pageNum);
 
         if (append) {
           setLogs((prev) => [...prev, ...(data || [])]);
@@ -172,9 +174,9 @@ export default function Historique() {
         }
         setHasMore(from + PAGE_SIZE < (count || 0));
       } catch (err) {
-        setError("Impossible de charger l'historique : " + err.message);
+        if (request === revision.current) setError("Impossible de charger l'historique : " + err.message);
       } finally {
-        setLoading(false);
+        if (request === revision.current) { setLoading(false); setAppending(false); }
       }
     },
     [buildQuery],
@@ -182,10 +184,9 @@ export default function Historique() {
 
   const loadStats = useCallback(async () => {
     try {
-      const todayStr = localDateKey();
-      const weekStart = new Date();
-      weekStart.setDate(weekStart.getDate() - 6);
-      const weekStartStr = localDateKey(weekStart);
+      const day = libraryDay();
+      const todayStr = startOfLibraryDay(day);
+      const weekStartStr = startOfLibraryDay(shiftDay(day, -6));
 
       const [{ count: todayCount }, { count: weekCount }] = await Promise.all([
         supabase
@@ -220,13 +221,9 @@ export default function Historique() {
   const exportCSV = async () => {
     try {
       setExporting(true);
-      const base = supabase
-        .from("bibli_activity_logs")
-        .select("*")
-        .order("created_at", { ascending: false });
-
-      const { data, error: err } = await buildQuery(base);
-      if (err) throw err;
+      const data = await readAllRows(() => buildQuery(supabase
+        .from("bibli_activity_logs").select("*", { count: "exact" })));
+      data.sort((a,b) => b.created_at.localeCompare(a.created_at));
 
       const rows = (data || []).map((r) => ({
         Date: new Date(r.created_at).toLocaleString("fr-FR"),
@@ -235,7 +232,7 @@ export default function Historique() {
         Utilisateur: r.user_info || "",
       }));
 
-      exportToCSV(rows, `historique-${new Date().toISOString().slice(0, 10)}`);
+      exportToCSV(rows, `historique-${libraryDay()}`);
     } catch (err) {
       setError("Erreur lors de l'export : " + err.message);
     } finally {
@@ -251,7 +248,7 @@ export default function Historique() {
   useEffect(() => {
     setPage(0);
     fetchLogs(0);
-  }, [filter, search, dateDebut, dateFin, userFilter]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fetchLogs]);
 
   useRealtimeTables(["bibli_activity_logs", "bibli_profiles"], () => {
     setPage(0);
@@ -262,7 +259,7 @@ export default function Historique() {
 
   const loadMore = () => {
     const next = page + 1;
-    setPage(next);
+    if (appending || loading) return;
     fetchLogs(next, true);
   };
 
@@ -357,14 +354,14 @@ export default function Historique() {
 
       {/* Filtres dates + utilisateur */}
       <div className="flex flex-wrap gap-3 items-center">
-        <div className="flex items-center gap-2">
-          <CalendarDays className="w-4 h-4 text-biblio-muted shrink-0" />
+        <div className="flex w-full sm:w-auto flex-wrap items-center gap-2">
+          <CalendarDays className="hidden sm:block w-4 h-4 text-biblio-muted shrink-0" />
           <input
             type="date"
             value={dateDebut}
             onChange={(e) => setDateDebut(e.target.value)}
             title="Date de début"
-            className="bg-biblio-card border border-white/10 rounded-lg px-3 py-2 text-sm text-biblio-text focus:outline-none focus:ring-2 focus:ring-biblio-accent"
+            className="min-w-0 flex-1 sm:flex-none bg-biblio-card border border-white/10 rounded-lg px-1 sm:px-3 py-2 text-sm text-biblio-text focus:outline-none focus:ring-2 focus:ring-biblio-accent"
           />
           <span className="text-biblio-muted text-xs">→</span>
           <input
@@ -372,10 +369,10 @@ export default function Historique() {
             value={dateFin}
             onChange={(e) => setDateFin(e.target.value)}
             title="Date de fin"
-            className="bg-biblio-card border border-white/10 rounded-lg px-3 py-2 text-sm text-biblio-text focus:outline-none focus:ring-2 focus:ring-biblio-accent"
+            className="min-w-0 flex-1 sm:flex-none bg-biblio-card border border-white/10 rounded-lg px-1 sm:px-3 py-2 text-sm text-biblio-text focus:outline-none focus:ring-2 focus:ring-biblio-accent"
           />
           {(dateDebut || dateFin) && (
-            <button
+            <button aria-label="Effacer les dates"
               onClick={() => {
                 setDateDebut("");
                 setDateFin("");
@@ -389,6 +386,7 @@ export default function Historique() {
         <div className="flex items-center gap-2">
           <User className="w-4 h-4 text-biblio-muted shrink-0" />
           <select
+            aria-label="Filtrer par utilisateur"
             value={userFilter}
             onChange={(e) => setUserFilter(e.target.value)}
             className="bg-biblio-card border border-white/10 rounded-lg px-3 py-2 text-sm text-biblio-text focus:outline-none focus:ring-2 focus:ring-biblio-accent"
@@ -522,6 +520,7 @@ export default function Historique() {
           {hasMore && (
             <div className="pt-4 text-center">
               <button
+                disabled={appending}
                 onClick={loadMore}
                 className="px-6 py-2.5 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg text-sm font-medium transition-colors"
               >

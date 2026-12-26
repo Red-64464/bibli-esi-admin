@@ -1,4 +1,5 @@
 import PropTypes from "prop-types";
+import { useState } from "react";
 import MotionOverlay from "./MotionOverlay";
 import { X, FileText, FileCode, Table } from "lucide-react";
 
@@ -31,13 +32,31 @@ export default function ExportModal({
   onExport,
   title = "Exporter les données",
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const runExport = async (format) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onExport(format);
+      onClose();
+    } catch (err) {
+      setError(err?.message || "Échec de l’export. Vérifiez la connexion puis réessayez.");
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
-    <MotionOverlay className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+    <MotionOverlay role="dialog" aria-modal="true" aria-label={title} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
       <div data-motion-panel className="bg-biblio-card rounded-2xl border border-white/10 p-6 w-80 space-y-4 shadow-2xl">
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-semibold">{title}</h2>
           <button
             onClick={onClose}
+            aria-label="Fermer"
+            disabled={busy}
             className="text-biblio-muted hover:text-biblio-text transition-colors"
           >
             <X className="w-5 h-5" />
@@ -48,14 +67,14 @@ export default function ExportModal({
           Choisissez le format d&apos;export :
         </p>
 
+        {error && <p role="alert" className="text-sm text-biblio-danger">{error}</p>}
+        {busy && <p role="status" className="text-sm text-biblio-muted">Préparation du fichier…</p>}
         <div className="space-y-2">
           {formats.map(({ key, label, desc, icon: Icon, color }) => (
             <button
               key={key}
-              onClick={() => {
-                onExport(key);
-                onClose();
-              }}
+              disabled={busy}
+              onClick={() => runExport(key)}
               className="w-full flex items-center gap-3 px-4 py-3 rounded-lg bg-white/5 hover:bg-white/10 transition-colors text-left group"
             >
               <Icon className={`w-5 h-5 shrink-0 ${color}`} />

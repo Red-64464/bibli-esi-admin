@@ -3,12 +3,15 @@ import { customFieldType } from "../lib/catalogPropTypes";
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import Papa from "papaparse";
+import { usePermissions } from "../contexts/usePermissions";
+import { readAllRows } from "../lib/readAllRows";
+import { libraryDay } from "../lib/circulation";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
 import { logActivity } from "../lib/activityLog";
-import { useAuth } from "../contexts/AuthContext";
+import { useAuth } from "../contexts/useAuth";
 import {
   Users,
   Loader2,
@@ -58,12 +61,14 @@ function CustomFieldsEditor({ fields, onChange }) {
       {fields.map((f, i) => (
         <div key={i} className="flex gap-2 items-center">
           <input
+            aria-label="Nom du champ personnalisé"
             value={f.key}
             onChange={(e) => updateField(i, "key", e.target.value)}
             placeholder="Clé (ex: promotion)"
             className="bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-biblio-text placeholder-biblio-muted focus:outline-none focus:ring-2 focus:ring-biblio-accent flex-1"
           />
           <input
+            aria-label="Valeur du champ personnalisé"
             value={f.value}
             onChange={(e) => updateField(i, "value", e.target.value)}
             placeholder="Valeur (ex: BAC2)"
@@ -71,6 +76,7 @@ function CustomFieldsEditor({ fields, onChange }) {
           />
           <button
             type="button"
+            aria-label="Supprimer le champ personnalisé"
             onClick={() => removeField(i)}
             className="text-biblio-muted hover:text-biblio-danger transition-colors shrink-0"
           >
@@ -92,6 +98,7 @@ function CustomFieldsEditor({ fields, onChange }) {
 // CSV import modal
 function ImportCSVModal({ onClose, onImported }) {
   const fileRef = useRef(null);
+  const currentFile = useRef(0);
   const [loading, setLoading] = useState(false);
   const [preview, setPreview] = useState([]);
   const [error, setError] = useState("");
@@ -99,41 +106,51 @@ function ImportCSVModal({ onClose, onImported }) {
 
   const handleFile = (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || loading) return;
+    const request = ++currentFile.current;
     setError("");
     setSuccess("");
+    setPreview([]);
+    e.target.value = "";
     Papa.parse(file, {
       header: true,
-      skipEmptyLines: true,
+      skipEmptyLines: "greedy",
+      transformHeader: (header) => header.trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase().replace(/\s+/g, "_"),
       complete: (results) => {
-        const rows = results.data.map((r) => ({
-          nom: r.nom?.trim() || "",
-          prenom: r.prenom?.trim() || "",
-          numero_etudiant: r.numero_etudiant?.trim() || "",
-          email: buildStudentEmail(r.numero_etudiant?.trim() || ""),
-        }));
+        if (request !== currentFile.current) return;
+        if (results.errors.length) return setError("CSV illisible. Vérifiez les colonnes et le séparateur.");
+        const rows = [];
+        for (const [index, raw] of results.data.entries()) {
+          const { data, error: validationError } = parseOrMessage(studentSchema, {
+            nom: raw.nom || "",
+            prenom: raw.prenom || "",
+            numero_etudiant: raw.numero_etudiant || "",
+            notes_admin: raw.notes_admin || raw.notes,
+          });
+          if (validationError) return setError(`Ligne ${index + 2} · ${validationError}`);
+          rows.push(data);
+        }
+        if (!rows.length) return setError("Le fichier ne contient aucun étudiant.");
         setPreview(rows);
       },
-      error: (err) => setError("Erreur de parsing : " + err.message),
+      error: (err) => {
+        if (request === currentFile.current) setError("Erreur de lecture : " + err.message);
+      },
     });
   };
 
   const handleImport = async () => {
-    if (!preview.length) return;
+    if (loading || !preview.length) return;
     setLoading(true);
     setError("");
     try {
-      const valid = preview.filter((r) => r.nom && r.prenom);
-      if (!valid.length) {
-        setError("Aucune ligne valide (nom et prénom requis).");
-        setLoading(false);
-        return;
-      }
-      const { error: err } = await supabase
+      const { count, error: err } = await supabase
         .from("bibli_etudiants")
-        .upsert(valid, { ignoreDuplicates: true });
+        .upsert(preview, { onConflict: "numero_etudiant", ignoreDuplicates: true, count: "exact" });
       if (err) throw err;
-      setSuccess(`${valid.length} étudiant(s) importé(s) avec succès.`);
+      setSuccess(count == null ? "Nombre de fiches non confirmé. Vérifiez la liste des étudiants." :
+        `${count} étudiant(s) importé(s), ${preview.length - count} doublon(s) ignoré(s).`);
       setPreview([]);
       onImported();
     } catch (err) {
@@ -151,6 +168,7 @@ function ImportCSVModal({ onClose, onImported }) {
       />
       <div data-motion-panel className="relative bg-biblio-card border border-white/10 rounded-2xl shadow-xl p-6 w-full max-w-2xl space-y-5 max-h-[90vh] overflow-y-auto">
         <button
+          aria-label="Fermer"
           onClick={onClose}
           className="absolute top-4 right-4 text-biblio-muted hover:text-biblio-text transition-colors"
         >
@@ -174,16 +192,17 @@ function ImportCSVModal({ onClose, onImported }) {
 
         {/* File input */}
         <div>
-          <label className="flex flex-col items-center justify-center gap-3 border-2 border-dashed border-white/20 rounded-xl p-8 cursor-pointer hover:border-biblio-accent/50 transition-colors group">
+          <label className="flex flex-col items-center justify-center gap-3 border-2 border-dashed border-white/20 focus-within:ring-2 focus-within:ring-biblio-accent rounded-xl p-8 cursor-pointer hover:border-biblio-accent/50 transition-colors group">
             <Upload className="w-8 h-8 text-biblio-muted group-hover:text-biblio-accent transition-colors" />
             <span className="text-sm text-biblio-muted group-hover:text-biblio-text transition-colors">
               Cliquer pour sélectionner un fichier CSV
             </span>
             <input
               ref={fileRef}
+              disabled={loading}
               type="file"
               accept=".csv,text/csv"
-              className="hidden"
+              className="sr-only"
               onChange={handleFile}
             />
           </label>
@@ -300,6 +319,10 @@ const FILTER_OPTIONS = [
 export default function Etudiants() {
   const navigate = useNavigate();
   const { session } = useAuth();
+  const { can } = usePermissions();
+  const lastRequest = useRef(0);
+  const [creating, setCreating] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [etudiants, setEtudiants] = useState([]);
   const [prets, setPrets] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -325,29 +348,26 @@ export default function Etudiants() {
   useEffect(() => {
     fetchData();
   }, []);
-  useRealtimeTables(["bibli_etudiants", "bibli_prets"], () => fetchData());
+  useRealtimeTables(["bibli_etudiants", "bibli_prets", "bibli_livres"], () => fetchData());
 
   const fetchData = async () => {
+    const request = ++lastRequest.current;
     try {
-      setLoading(true);
-      const [etudRes, pretsRes] = await Promise.all([
-        supabase
-          .from("bibli_etudiants")
-          .select("*")
-          .order("date_inscription", { ascending: false }),
-        supabase
-          .from("bibli_prets")
-          .select("*, livres:bibli_livres(titre)")
-          .eq("rendu", false),
+      const [students, loans] = await Promise.all([
+        readAllRows(() => supabase.from("bibli_etudiants")
+          .select("id, nom, prenom, email, numero_etudiant, notes_admin, champs_custom, photo_url, date_inscription, updated_at", { count: "exact" })),
+        readAllRows(() => supabase.from("bibli_prets")
+          .select("id, etudiant_id, date_pret, date_retour_prevue, statut, rendu, livres:bibli_livres(titre)", { count: "exact" })
+          .eq("rendu", false)),
       ]);
-      if (etudRes.error) throw etudRes.error;
-      if (pretsRes.error) throw pretsRes.error;
-      setEtudiants(etudRes.data || []);
-      setPrets(pretsRes.data || []);
+      if (request !== lastRequest.current) return;
+      setEtudiants(students);
+      setPrets(loans);
+      setError((message) => message.startsWith("Impossible de charger") ? "" : message);
     } catch (err) {
-      setError("Impossible de charger les données : " + err.message);
+      if (request === lastRequest.current) setError("Impossible de charger les données : " + err.message);
     } finally {
-      setLoading(false);
+      if (request === lastRequest.current) setLoading(false);
     }
   };
 
@@ -370,31 +390,25 @@ export default function Etudiants() {
     return obj;
   };
 
-  // Helpers: prets per student
-  const getPretsEtudiant = (etudiantId) =>
-    prets.filter((p) => p.etudiant_id === etudiantId);
-
-  const getLivresEmpruntes = (etudiantId) =>
-    getPretsEtudiant(etudiantId)
-      .filter((p) => {
-        const s = getPretStatut(p);
-        return s === "en_cours" || s === "en_retard";
-      })
-      .map((p) => p.livres?.titre || "Titre inconnu");
-
-  const hasRetard = (etudiantId) =>
-    getPretsEtudiant(etudiantId).some(
-      (p) => getPretStatut(p) === "en_retard",
-    );
-
-  const nbPretsEnCours = (etudiantId) =>
-    getPretsEtudiant(etudiantId).filter((p) => {
-      const s = getPretStatut(p);
-      return s === "en_cours" || s === "en_retard";
-    }).length;
+  // Un seul parcours des prêts actifs, y compris pendant le tri par nombre de prêts.
+  const loansByStudent = useMemo(() => {
+    const map = new Map();
+    for (const loan of prets) {
+      if (!map.has(loan.etudiant_id)) map.set(loan.etudiant_id, []);
+      map.get(loan.etudiant_id).push(loan);
+    }
+    return map;
+  }, [prets]);
+  const getPretsEtudiant = id => loansByStudent.get(id) || [];
+  const getLivresEmpruntes = id => getPretsEtudiant(id).map(p => p.livres?.titre || "Titre inconnu");
+  const hasRetard = id => getPretsEtudiant(id).some(p => getPretStatut(p) === "en_retard");
+  const nbPretsEnCours = id => getPretsEtudiant(id).length;
 
   const handleAdd = async (e) => {
     e.preventDefault();
+    if (creating || !can("etudiants_ajouter")) return;
+    const id = crypto.randomUUID();
+    setCreating(true);
     try {
       const { data: payload, error: validationError } = parseOrMessage(studentSchema, {
         nom: form.numero_etudiant.trim(),
@@ -407,7 +421,7 @@ export default function Etudiants() {
         setError(validationError);
         return;
       }
-      const { error: err } = await supabase.from("bibli_etudiants").insert([payload]);
+      const { error: err } = await supabase.from("bibli_etudiants").insert({ ...payload, id }).select("id").single();
       if (err) {
         if (err.code === "23505")
           setError("Cet email ou numéro étudiant existe déjà.");
@@ -433,11 +447,15 @@ export default function Etudiants() {
           champs_custom: serializeCustomFields(form.champs_custom),
         });
         if (payload) {
-          await enqueueOfflineAction({
-            type: "student:create",
-            label: `Étudiant : ${payload.numero_etudiant}`,
-            payload,
-          });
+          try {
+            await enqueueOfflineAction({
+              type: "student:create",
+              label: `Étudiant : ${payload.numero_etudiant}`,
+              payload: { ...payload, id },
+            });
+          } catch (queueError) {
+            return setError("Sauvegarde locale impossible : " + queueError.message);
+          }
           setForm(emptyForm);
           setShowForm(false);
           setError("Supabase est indisponible : l'étudiant est sauvegardé localement et sera synchronisé plus tard.");
@@ -445,35 +463,18 @@ export default function Etudiants() {
         }
       }
       setError("Erreur lors de l'ajout : " + err.message);
+    } finally {
+      setCreating(false);
     }
   };
 
   const handleDeleteConfirmed = async (id) => {
+    if (deleting || !can("etudiants_supprimer")) return;
+    setDeleting(true);
+    setError("");
     try {
       const etudiant = etudiants.find((e) => e.id === id);
-      const activeLivreIds = [
-        ...new Set(
-          prets
-            .filter((p) => p.etudiant_id === id && !p.rendu && p.livre_id)
-            .map((p) => p.livre_id),
-        ),
-      ];
-      if (activeLivreIds.length) {
-        const { error: livresErr } = await supabase
-          .from("bibli_livres")
-          .update({ disponible: true, statut: "disponible" })
-          .in("id", activeLivreIds);
-        if (livresErr) throw livresErr;
-      }
-      const { error: pretsErr } = await supabase
-        .from("bibli_prets")
-        .delete()
-        .eq("etudiant_id", id);
-      if (pretsErr) throw pretsErr;
-      const { error: err } = await supabase
-        .from("bibli_etudiants")
-        .delete()
-        .eq("id", id);
+      const { error: err } = await supabase.rpc("bibli_delete_student", { student_id: id });
       if (err) throw err;
       await logActivity({
         action_type: "etudiant_supprime",
@@ -485,11 +486,13 @@ export default function Etudiants() {
     } catch (err) {
       setError("Erreur lors de la suppression : " + err.message);
     } finally {
+      setDeleting(false);
       setConfirmDelete(null);
     }
   };
 
   const openEdit = (etudiant) => {
+    setError("");
     setEditEtudiant(etudiant);
     setEditForm({
       nom: etudiant.nom || "",
@@ -502,7 +505,8 @@ export default function Etudiants() {
 
   const handleEditSave = async (e) => {
     e.preventDefault();
-    if (!editEtudiant) return;
+    if (!editEtudiant || editLoading || !can("etudiants_modifier")) return;
+    setError("");
     setEditLoading(true);
     try {
       const { data: payload, error: validationError } = parseOrMessage(studentSchema, {
@@ -517,11 +521,15 @@ export default function Etudiants() {
         setEditLoading(false);
         return;
       }
-      const { error: err } = await supabase
+      const { data: updated, error: err } = await supabase
         .from("bibli_etudiants")
         .update(payload)
-        .eq("id", editEtudiant.id);
+        .eq("id", editEtudiant.id)
+        .eq("updated_at", editEtudiant.updated_at)
+        .select("id")
+        .maybeSingle();
       if (err) throw err;
+      if (!updated) throw new Error("Cette fiche a changé ou n’est plus accessible. Rouvrez-la.");
       await logActivity({
         action_type: "etudiant_modifie",
         description: `Étudiant « ${payload.prenom} ${payload.nom} » modifié`,
@@ -537,8 +545,7 @@ export default function Etudiants() {
   };
 
   const handleExport = async (format) => {
-    const { data } = await supabase.from("bibli_etudiants").select("*");
-    const rows = (data || []).map((e) => ({
+    const rows = etudiants.map((e) => ({
       Prénom: e.prenom,
       Nom: e.nom,
       Email: e.email || "",
@@ -548,7 +555,7 @@ export default function Etudiants() {
         : "",
       Notes: e.notes_admin || "",
     }));
-    const filename = `etudiants_${new Date().toISOString().slice(0, 10)}`;
+    const filename = `etudiants_${libraryDay()}`;
     if (format === "csv") exportCSV(rows, filename);
     else if (format === "excel") exportExcel(rows, filename, "Étudiants");
     else exportJSON(rows, filename);
@@ -557,7 +564,7 @@ export default function Etudiants() {
   // Filter → Sort → Paginate pipeline
   const etudiantsApresFiltre = etudiants
     .filter((e) => {
-      const q = debouncedRecherche.toLowerCase();
+      const q = debouncedRecherche.trim().toLowerCase();
       const matchSearch =
         !q ||
         e.nom?.toLowerCase().includes(q) ||
@@ -587,10 +594,8 @@ export default function Etudiants() {
     });
 
   const totalPages = Math.max(1, Math.ceil(etudiantsApresFiltre.length / PAGE_SIZE));
-  const etudiantsFiltres = etudiantsApresFiltre.slice(
-    (page - 1) * PAGE_SIZE,
-    page * PAGE_SIZE,
-  );
+  const currentPage = Math.min(page, totalPages);
+  const etudiantsFiltres = etudiantsApresFiltre.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
 
   // Reset page when filter/search changes
   const handleFilterChange = (v) => {
@@ -630,18 +635,21 @@ export default function Etudiants() {
         </div>
         <div className="flex gap-3 flex-wrap">
           <button
+            disabled={!can("etudiants_ajouter")}
             onClick={() => setShowImportModal(true)}
             className="px-4 py-2.5 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg font-medium transition-colors flex items-center gap-2 text-sm"
           >
             <Upload className="w-4 h-4" /> Import CSV
           </button>
           <button
+            disabled={loading || !etudiants.length}
             onClick={() => setShowExportModal(true)}
             className="px-4 py-2.5 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg font-medium transition-colors flex items-center gap-2 text-sm"
           >
             <Download className="w-4 h-4" /> Export
           </button>
           <button
+            disabled={!can("etudiants_ajouter") || creating}
             onClick={() => setShowForm(!showForm)}
             className="px-5 py-2.5 bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg font-medium transition-colors flex items-center gap-2"
           >
@@ -652,7 +660,7 @@ export default function Etudiants() {
       </div>
 
       {/* Formulaire d'ajout */}
-      {showForm && (
+      {showForm && can("etudiants_ajouter") && (
         <form
           data-motion-reveal
           onSubmit={handleAdd}
@@ -660,10 +668,11 @@ export default function Etudiants() {
         >
           <h2 className="text-lg font-semibold">Nouvel étudiant</h2>
           <div>
-            <label className="text-xs font-medium text-biblio-muted block mb-1">
+            <label htmlFor="student-id" className="text-xs font-medium text-biblio-muted block mb-1">
               Matricule *
             </label>
             <input
+              id="student-id"
               required
               inputMode="numeric"
               pattern="[0-9]{4,12}"
@@ -679,6 +688,7 @@ export default function Etudiants() {
           <div className="flex gap-3">
             <button
               type="submit"
+              disabled={creating}
               className="px-5 py-2.5 bg-biblio-success hover:bg-biblio-success/80 text-white rounded-lg font-medium transition-colors"
             >
               Enregistrer
@@ -694,7 +704,7 @@ export default function Etudiants() {
         </form>
       )}
 
-      {error && (
+      {error && !editEtudiant && (
         <div className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           {error}
@@ -706,6 +716,7 @@ export default function Etudiants() {
         <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-biblio-muted" />
         <input
           type="text"
+          aria-label="Rechercher un étudiant"
           value={recherche}
           onChange={(e) => handleSearchChange(e.target.value)}
           placeholder="Rechercher un étudiant (nom, prénom, email, numéro)…"
@@ -745,6 +756,7 @@ export default function Etudiants() {
         <div className="flex items-center gap-2">
           <ArrowUpDown className="w-4 h-4 text-biblio-muted shrink-0" />
           <select
+            aria-label="Trier les étudiants"
             value={sortMode}
             onChange={(e) => handleSortChange(e.target.value)}
             className="bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-sm text-biblio-text focus:outline-none focus:ring-2 focus:ring-biblio-accent"
@@ -778,16 +790,16 @@ export default function Etudiants() {
                 etudiant={etudiant}
                 livresEmpruntes={getLivresEmpruntes(etudiant.id)}
                 hasRetard={hasRetard(etudiant.id)}
-                onDelete={(id) => setConfirmDelete(id)}
-                onEdit={openEdit}
-                onNouveauPret={(student) => navigate("/prets", { state: { etudiantId: student.id } })}
+                onDelete={can("etudiants_supprimer") ? setConfirmDelete : undefined}
+                onEdit={can("etudiants_modifier") ? openEdit : undefined}
+                onNouveauPret={can("prets_creer") && can("prets_voir") ? (student) => navigate("/prets", { state: { etudiantId: student.id } }) : undefined}
               />
             ))}
           </div>
 
           {/* Pagination */}
           <Pagination
-            page={page}
+            page={currentPage}
             totalPages={totalPages}
             onPage={setPage}
           />
@@ -804,6 +816,7 @@ export default function Etudiants() {
                 l&apos;étudiant
               </h2>
               <button
+                aria-label="Fermer"
                 onClick={() => setEditEtudiant(null)}
                 className="text-biblio-muted hover:text-biblio-text"
               >
@@ -811,12 +824,14 @@ export default function Etudiants() {
               </button>
             </div>
             <form onSubmit={handleEditSave} className="p-6 space-y-5">
+              {error && <p role="alert" className="text-sm text-biblio-danger">{error}</p>}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="text-xs font-medium text-biblio-muted block mb-1">
+                  <label htmlFor="student-edit-first" className="text-xs font-medium text-biblio-muted block mb-1">
                     Prénom *
                   </label>
                   <input
+                    id="student-edit-first"
                     required
                     value={editForm.prenom}
                     onChange={(e) =>
@@ -827,10 +842,11 @@ export default function Etudiants() {
                   />
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-biblio-muted block mb-1">
+                  <label htmlFor="student-edit-last" className="text-xs font-medium text-biblio-muted block mb-1">
                     Nom *
                   </label>
                   <input
+                    id="student-edit-last"
                     required
                     value={editForm.nom}
                     onChange={(e) =>
@@ -841,10 +857,14 @@ export default function Etudiants() {
                   />
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-biblio-muted block mb-1">
+                  <label htmlFor="student-edit-id" className="text-xs font-medium text-biblio-muted block mb-1">
                     Numéro étudiant
                   </label>
                   <input
+                    id="student-edit-id"
+                    required
+                    inputMode="numeric"
+                    pattern="[0-9]{4,12}"
                     value={editForm.numero_etudiant}
                     onChange={(e) =>
                       setEditForm({
@@ -856,18 +876,19 @@ export default function Etudiants() {
                   />
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-biblio-muted block mb-1">
+                  <p className="text-xs font-medium text-biblio-muted block mb-1">
                     Email automatique
-                  </label>
+                  </p>
                   <div className={`${INPUT_CLASS} bg-white/3 text-biblio-muted`}>
                     {buildStudentEmail(editForm.numero_etudiant) || "matricule@etu.he2b.be"}
                   </div>
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="text-xs font-medium text-biblio-muted block mb-1 flex items-center gap-1">
+                  <label htmlFor="student-notes" className="text-xs font-medium text-biblio-muted block mb-1 flex items-center gap-1">
                     <StickyNote className="w-3 h-3" /> Notes administrateur
                   </label>
                   <textarea
+                    id="student-notes"
                     rows={2}
                     value={editForm.notes_admin}
                     onChange={(e) =>
@@ -919,10 +940,10 @@ export default function Etudiants() {
         {confirmDelete !== null && (
           <ConfirmModal
             title="Supprimer l'étudiant"
-            message="Supprimer cet étudiant ? Ses prêts associés seront également supprimés. Cette action est irréversible."
+            message="Supprimer définitivement cette fiche et son historique de prêts, de réservations et d’amendes ? Les prêts et réservations en cours ou les amendes impayées bloquent la suppression."
             danger
             onConfirm={() => handleDeleteConfirmed(confirmDelete)}
-            onCancel={() => setConfirmDelete(null)}
+            onCancel={() => !deleting && setConfirmDelete(null)}
           />
         )}
       </AnimatePresence>
@@ -938,7 +959,7 @@ export default function Etudiants() {
       </AnimatePresence>
 
       <AnimatePresence>
-        {showImportModal && (
+        {showImportModal && can("etudiants_ajouter") && (
           <ImportCSVModal
             onClose={() => setShowImportModal(false)}
             onImported={() => {

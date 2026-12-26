@@ -8,7 +8,6 @@ export const bookType = import.meta.env.DEV ? PropTypes.shape({
   isbn: PropTypes.string,
   editeur: PropTypes.string,
   annee: PropTypes.oneOfType([PropTypes.number, PropTypes.string]),
-  nb_pages: PropTypes.number,
   nb_exemplaires: PropTypes.number,
   categorie: PropTypes.string,
   couverture_url: PropTypes.string,

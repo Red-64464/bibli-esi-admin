@@ -31,7 +31,7 @@ export function Toast({ id, type = "success", message, onClose }) {
     <m.div
       {...noticeMotion}
       role={type === "error" ? "alert" : "status"}
-      className={`flex items-start gap-3 px-4 py-3 rounded-xl border shadow-lg max-w-sm w-full ${BG[type]}`}
+      className={`pointer-events-auto flex items-start gap-3 px-4 py-3 rounded-xl border shadow-lg max-w-sm w-full ${BG[type]}`}
     >
       {ICONS[type]}
       <p className="text-sm text-biblio-text flex-1 leading-snug">{message}</p>
@@ -53,7 +53,7 @@ export function Toast({ id, type = "success", message, onClose }) {
  */
 export function ToastContainer({ toasts, onClose }) {
   return (
-    <div className="fixed bottom-6 right-6 z-[100] flex flex-col gap-2 items-end">
+    <div className="fixed bottom-6 inset-x-4 sm:left-auto sm:right-6 pointer-events-none z-[100] flex flex-col gap-2 items-end">
       <AnimatePresence initial={false}>
         {toasts.map((t) => (
           <Toast key={t.id} {...t} onClose={onClose} />

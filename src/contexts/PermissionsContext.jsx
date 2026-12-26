@@ -1,65 +1,34 @@
 import PropTypes from "prop-types";
-import { createContext, useContext } from "react";
-import { useAuth } from "./AuthContext";
+import { useMemo } from "react";
+import { PermissionsContext, ALL_PERMISSIONS } from "./usePermissions";
+import { useAuth } from "./useAuth";
 
-const PermissionsContext = createContext(null);
+const DEFAULT_READ = new Set(["dashboard", "livres_voir", "etudiants_voir", "prets_voir", "statistiques"]);
 
-/**
- * Liste de toutes les permissions disponibles avec leurs valeurs par défaut.
- * Super admin : toutes à true. Librarian : selon colonne permissions JSONB.
- */
-export const ALL_PERMISSIONS = {
-  dashboard: true,
-  livres_voir: true,
-  livres_ajouter: true,
-  livres_modifier: true,
-  livres_supprimer: true,
-  etudiants_voir: true,
-  etudiants_ajouter: true,
-  etudiants_modifier: true,
-  etudiants_supprimer: true,
-  prets_voir: true,
-  prets_creer: true,
-  prets_retourner: true,
-  statistiques: true,
-  notifications: true,
-  historique: true,
-  reservations: true,
-  admins: false,
-  parametres: false,
-};
+function librarianPermissions(stored) {
+  return Object.fromEntries(Object.keys(ALL_PERMISSIONS).map(key => {
+    if (key === "admins" || key === "parametres") return [key, false];
+    const granted = Object.hasOwn(stored ?? {}, key) ? stored[key] === true : DEFAULT_READ.has(key);
+    return [key, granted];
+  }));
+}
 
 export function PermissionsProvider({ children }) {
   const { session } = useAuth();
-
-  /**
-   * Vérifie si l'utilisateur courant possède la permission donnée.
-   * Super admin → toujours true.
-   * Librarian → lit session.permissions (JSONB).
-   */
-  const can = (permission) => {
-    if (!session) return false;
-    if (session.role === "super_admin") return true;
-    // Librarian : vérifier les permissions stockées
-    const perms = session.permissions || {};
-    if (permission in perms) return Boolean(perms[permission]);
-    // Fallback : valeur par défaut du schéma
-    return ALL_PERMISSIONS[permission] ?? false;
-  };
-
-  return (
-    <PermissionsContext.Provider value={{ can }}>
-      {children}
-    </PermissionsContext.Provider>
-  );
+  const access = useMemo(() => {
+    const rights = librarianPermissions(session?.permissions);
+    return {
+      librarianPermissions,
+      can(permission) {
+        if (session?.role === "super_admin") return true;
+        if (session?.role !== "librarian") return false;
+        if (permission === "recherche") return rights.livres_voir || rights.etudiants_voir || rights.prets_voir;
+        return rights[permission] === true;
+      },
+    };
+  }, [session]);
+  return <PermissionsContext.Provider value={access}>{children}</PermissionsContext.Provider>;
 }
-
-export const usePermissions = () => {
-  const ctx = useContext(PermissionsContext);
-  if (!ctx)
-    throw new Error("usePermissions must be used inside <PermissionsProvider>");
-  return ctx;
-};
 
 if (import.meta.env.DEV) {
   PermissionsProvider.propTypes = { children: PropTypes.node.isRequired };

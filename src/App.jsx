@@ -1,8 +1,8 @@
 import PropTypes from "prop-types";
 import { Component, lazy, Suspense, useEffect, useRef } from "react";
-import { Routes, Route, Navigate, useLocation, useNavigationType } from "react-router-dom";
+import { Routes, Route, useLocation, useNavigationType } from "react-router-dom";
 import { AnimatePresence, useIsPresent } from "motion/react";
-import { useAdminMotion } from "./contexts/MotionContext";
+import { useAdminMotion } from "./contexts/useAdminMotion";
 import * as m from "motion/react-m";
 import { AuthProvider } from "./contexts/AuthContext";
 import { ToastProvider } from "./contexts/ToastContext";
@@ -24,16 +24,15 @@ const lazyWithUpdateRecovery = (importPage) =>
   lazy(async () => {
     try {
       const page = await importPage();
-      sessionStorage.removeItem("bibliesi-reload-after-update");
+      try { sessionStorage.removeItem("bibliesi-reload-after-update"); } catch { /* Stockage inaccessible. */ }
       return page;
     } catch (error) {
-      const alreadyReloaded = sessionStorage.getItem(
-        "bibliesi-reload-after-update",
-      );
-      if (!alreadyReloaded) {
-        sessionStorage.setItem("bibliesi-reload-after-update", "1");
-        window.location.reload();
-      }
+      try {
+        if (!sessionStorage.getItem("bibliesi-reload-after-update")) {
+          sessionStorage.setItem("bibliesi-reload-after-update", "1");
+          window.location.reload();
+        }
+      } catch { /* Laisser le bouton de reprise agir si le stockage est bloqué. */ }
       throw error;
     }
   });
@@ -52,6 +51,23 @@ const Reservations = lazyWithUpdateRecovery(() => import("./pages/Reservations")
 const Calendrier = lazyWithUpdateRecovery(() => import("./pages/Calendrier"));
 const RechercheGlobale = lazyWithUpdateRecovery(() => import("./pages/RechercheGlobale"));
 
+// L'ordre détermine aussi la première page accessible si le tableau de bord est interdit.
+const adminPages = [
+  { path: "/", permission: "dashboard", page: Dashboard },
+  { path: "/livres", permission: "livres_voir", page: Livres },
+  { path: "/etudiants", permission: "etudiants_voir", page: Etudiants },
+  { path: "/etudiants/:id", permission: "etudiants_voir", page: EtudiantDetail },
+  { path: "/prets", permission: "prets_voir", page: Prets },
+  { path: "/reservations", permission: "reservations", page: Reservations },
+  { path: "/calendrier", permission: "dashboard", page: Calendrier },
+  { path: "/notifications", permission: "notifications", page: Notifications },
+  { path: "/historique", permission: "historique", page: Historique },
+  { path: "/statistiques", permission: "statistiques", page: Statistiques },
+  { path: "/recherche", permission: "recherche", page: RechercheGlobale },
+  { path: "/admins", permission: "admins", page: Admins },
+  { path: "/parametres", permission: "parametres", page: Parametres },
+];
+
 class AppErrorBoundary extends Component {
   state = { hasError: false };
 
@@ -64,7 +80,7 @@ class AppErrorBoundary extends Component {
   }
 
   reloadApp = () => {
-    sessionStorage.removeItem("bibliesi-reload-after-update");
+    try { sessionStorage.removeItem("bibliesi-reload-after-update"); } catch { /* Stockage inaccessible. */ }
     window.location.reload();
   };
 
@@ -160,51 +176,7 @@ function App() {
                 <PermissionsProvider>
                   <Layout>
                     <AnimatedPages>
-                      {(location) => <Routes location={location}>
-                        <Route path="/" element={<Dashboard />} />
-                        <Route path="/livres" element={<Livres />} />
-                        <Route path="/etudiants" element={<Etudiants />} />
-                        <Route
-                          path="/etudiants/:id"
-                          element={<EtudiantDetail />}
-                        />
-                        <Route path="/prets" element={<Prets />} />
-                        <Route
-                          path="/notifications"
-                          element={<Notifications />}
-                        />
-                        <Route path="/historique" element={<Historique />} />
-                        <Route
-                          path="/statistiques"
-                          element={<Statistiques />}
-                        />
-                        <Route
-                          path="/reservations"
-                          element={<Reservations />}
-                        />
-                        <Route path="/calendrier" element={<Calendrier />} />
-                        <Route
-                          path="/recherche"
-                          element={<RechercheGlobale />}
-                        />
-                        <Route
-                          path="/admins"
-                          element={
-                            <RoleRoute requiredRole="super_admin">
-                              <Admins />
-                            </RoleRoute>
-                          }
-                        />
-                        <Route
-                          path="/parametres"
-                          element={
-                            <RoleRoute requiredRole="super_admin">
-                              <Parametres />
-                            </RoleRoute>
-                          }
-                        />
-                        <Route path="*" element={<Navigate to="/" replace />} />
-                      </Routes>}
+                      {(location) => <RoleRoute location={location} pages={adminPages} />}
                     </AnimatedPages>
                   </Layout>
                 </PermissionsProvider>
@@ -227,5 +199,5 @@ if (import.meta.env.DEV) {
     navigationType: PropTypes.string.isRequired,
     children: PropTypes.node.isRequired,
   };
-  AnimatedPages.propTypes = { children: PropTypes.node.isRequired };
+  AnimatedPages.propTypes = { children: PropTypes.func.isRequired };
 }

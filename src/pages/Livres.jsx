@@ -1,12 +1,12 @@
 import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
-import { useState, useEffect, useRef, useCallback } from "react";
-import { useNavigate } from "react-router-dom";
+import { useState, useEffect, useRef, useCallback, useId, cloneElement, Children, isValidElement } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import Papa from "papaparse";
 import { supabase } from "../lib/supabase";
 import { logActivity } from "../lib/activityLog";
-import { useAuth } from "../contexts/AuthContext";
+import { useAuth } from "../contexts/useAuth";
 import { useDebounce } from "../lib/utils";
 import {
   BookOpen,
@@ -47,7 +47,10 @@ import Pagination from "../components/Pagination";
 import { exportCSV, exportJSON, exportExcel } from "../lib/exports";
 import { printLabels } from "../lib/print";
 import { compressImage, imageExtension, validateImageFile } from "../lib/images";
-import { bookSchema, externalBookSchema, parseOrMessage } from "../lib/validation";
+import { usePermissions } from "../contexts/usePermissions";
+import { readAllRows } from "../lib/readAllRows";
+import { formatShelfLocation } from "../lib/shelfLocation";
+import { bookSchema, externalBookSchema, parseOrMessage, isbnVariants, normalizeISBN } from "../lib/validation";
 import { enqueueOfflineAction, shouldQueueWriteError } from "../lib/offlineQueue";
 
 const STATUTS_LIVRE = [
@@ -98,7 +101,7 @@ const emptyManualForm = {
   categorie: "",
   tags: "",
   emplacement: "",
-  nb_pages: "",
+
   nb_exemplaires: 1,
   statut: "disponible",
   couverture_url: "",
@@ -147,6 +150,7 @@ function ImageUploadZone({
           )}
           <button
             type="button"
+            aria-label="Retirer la couverture"
             onClick={() => onFileChange(null)}
             className="absolute -top-2 -right-2 bg-biblio-danger rounded-full p-0.5"
           >
@@ -154,7 +158,7 @@ function ImageUploadZone({
           </button>
         </div>
       ) : (
-        <label className="flex flex-col items-center justify-center gap-2 h-24 w-48 border-2 border-dashed border-white/20 rounded-lg cursor-pointer hover:border-biblio-accent/50 hover:bg-biblio-accent/5 transition-colors">
+        <label className="focus-within:ring-2 focus-within:ring-biblio-accent flex flex-col items-center justify-center gap-2 h-24 w-48 border-2 border-dashed border-white/20 rounded-lg cursor-pointer hover:border-biblio-accent/50 hover:bg-biblio-accent/5 transition-colors">
           <ImagePlus className="w-6 h-6 text-biblio-muted" />
           <span className="text-xs text-biblio-muted text-center px-2">
             {label}
@@ -162,7 +166,7 @@ function ImageUploadZone({
           <input
             type="file"
             accept="image/*"
-            className="hidden"
+            className="sr-only"
             onChange={(e) => {
               const file = e.target.files[0];
               if (file) onFileChange(file);
@@ -174,27 +178,32 @@ function ImageUploadZone({
   );
 }
 
-const CATALOG_COLUMNS = [
-  "titre", "sous_titre", "auteur", "isbn", "editeur", "annee", "langue",
-  "categorie", "tags", "resume", "description", "emplacement", "nb_pages", "nb_exemplaires",
-  "statut", "disponible", "couverture_url",
-];
-
-function catalogInsertPayload(book) {
-  return Object.fromEntries(
-    CATALOG_COLUMNS
-      .filter((column) => book[column] !== undefined)
-      .map((column) => [column, book[column]]),
-  );
+async function findExistingBook(book, excludeId) {
+  let query = supabase.from("bibli_livres").select("id, titre, auteur, isbn, emplacement, nb_exemplaires, couverture_url, editeur, annee");
+  if (excludeId) query = query.neq("id", excludeId);
+  if (book.isbn) {
+    const { data, error } = await query.in("isbn", isbnVariants(book.isbn)).limit(1);
+    if (error) throw error;
+    return data?.[0];
+  }
+  // Deux ISBN différents peuvent désigner deux éditions du même titre.
+  if (!book.auteur) return null;
+  const { data, error } = await query.ilike("titre", book.titre.replace(/[\\%_]/g, "\\$&"));
+  if (error) throw error;
+  if (data?.some(row => row.auteur?.toLowerCase() === book.auteur.toLowerCase())) {
+    throw new Error("Ce titre du même auteur existe déjà. Vérifiez son édition ou indiquez son ISBN.");
+  }
+  return null;
 }
 
 function Field({ label, children, col2 = false }) {
+  const id = useId();
   return (
     <div className={col2 ? "sm:col-span-2" : ""}>
-      <label className="text-xs font-medium text-biblio-muted block mb-1">
+      <label htmlFor={id} className="text-xs font-medium text-biblio-muted block mb-1">
         {label}
       </label>
-      {children}
+      {Children.map(children, (child, index) => index === 0 && isValidElement(child) ? cloneElement(child, { id }) : child)}
     </div>
   );
 }
@@ -202,6 +211,10 @@ function Field({ label, children, col2 = false }) {
 export default function Livres() {
   const { session } = useAuth();
   const navigate = useNavigate();
+  const { can } = usePermissions();
+  const canAdd = can("livres_ajouter");
+  const canEdit = can("livres_modifier");
+  const canDelete = can("livres_supprimer");
 
   const [livres, setLivres] = useState([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -214,9 +227,14 @@ export default function Livres() {
   const [shelvesError, setShelvesError] = useState(false);
   const activeShelf = shelves?.find(({ shelf }) => shelf === filtreEtagere);
   const bookRequest = useRef(0);
+  const shelfRequest = useRef(0);
+  const [catalogueError, setCatalogueError] = useState("");
 
   // Search with debounce
-  const [searchInput, setSearchInput] = useState("");
+  const [searchParams] = useSearchParams();
+  const initialQuery = searchParams.get("q") || "";
+  const [searchInput, setSearchInput] = useState(initialQuery);
+  useEffect(() => { setSearchInput(initialQuery); }, [initialQuery]);
   const recherche = useDebounce(searchInput, 300);
 
   // View + sort + pagination
@@ -251,11 +269,15 @@ export default function Livres() {
   // Camera scanner
   const [showCameraScanner, setShowCameraScanner] = useState(false);
   const [scannedIsbn, setScannedIsbn] = useState(null);
+  const [copyBook, setCopyBook] = useState(null);
   const [showUnresolvedBook, setShowUnresolvedBook] = useState(false);
   const [unresolvedRawScan, setUnresolvedRawScan] = useState("");
   const [showPendingBooks, setShowPendingBooks] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
   const [pendingToAdd, setPendingToAdd] = useState(null);
+
+  useEffect(() => () => { if (manualImagePreview) URL.revokeObjectURL(manualImagePreview); }, [manualImagePreview]);
+  useEffect(() => () => { if (editImagePreview) URL.revokeObjectURL(editImagePreview); }, [editImagePreview]);
 
   // QR code modal
   const [qrLivre, setQrLivre] = useState(null);
@@ -275,6 +297,13 @@ export default function Livres() {
   // Bulk selection
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [bulkLoading, setBulkLoading] = useState(false);
+  const [confirmBulk, setConfirmBulk] = useState(false);
+
+  // L’impression, le statut et la suppression ne concernent que les lignes visibles.
+  useEffect(() => {
+    setSelectedIds(new Set());
+    setConfirmBulk(false);
+  }, [page, vue, tri, filtreStatut, filtreCategorie, filtreEtagere, recherche]);
 
   const toggleSelect = (id) => {
     setSelectedIds((prev) => {
@@ -294,15 +323,22 @@ export default function Livres() {
   };
 
   const handleBulkDelete = async () => {
-    if (!selectedIds.size) return;
+    setConfirmBulk(false);
+    if (!selectedIds.size || bulkLoading || !canDelete) return;
     setBulkLoading(true);
     try {
       const ids = [...selectedIds];
-      const { error: err } = await supabase
+      const { data: modified, error: err } = await supabase
         .from("bibli_livres")
         .delete()
-        .in("id", ids);
+        .in("id", ids)
+        .select("id");
       if (err) throw err;
+      if (modified?.length !== ids.length) {
+        setSelectedIds(new Set());
+        await fetchLivres();
+        throw new Error("Certaines fiches ont changé ou vos droits sont insuffisants. Vérifiez le catalogue.");
+      }
       await logActivity({
         action_type: "livres_suppression_masse",
         description: `${ids.length} livre(s) supprimé(s) en masse`,
@@ -318,18 +354,24 @@ export default function Livres() {
   };
 
   const handleBulkStatusChange = async (newStatut) => {
-    if (!selectedIds.size) return;
+    if (!selectedIds.size || bulkLoading || !canEdit) return;
     setBulkLoading(true);
     try {
       const ids = [...selectedIds];
-      const { error: err } = await supabase
+      const { data: modified, error: err } = await supabase
         .from("bibli_livres")
         .update({
           statut: newStatut,
           disponible: newStatut === "disponible",
         })
-        .in("id", ids);
+        .in("id", ids)
+        .select("id");
       if (err) throw err;
+      if (modified?.length !== ids.length) {
+        setSelectedIds(new Set());
+        await fetchLivres();
+        throw new Error("Certaines fiches ont changé ou vos droits sont insuffisants. Vérifiez le catalogue.");
+      }
       await logActivity({
         action_type: "livres_statut_masse",
         description: `${ids.length} livre(s) → statut "${newStatut}"`,
@@ -377,10 +419,12 @@ export default function Livres() {
       let query = supabase.from("bibli_livres").select("*", { count: "exact" });
 
       // Server-side search
-      if (recherche) {
-        query = query.or(
-          `titre.ilike.%${recherche}%,auteur.ilike.%${recherche}%,isbn.ilike.%${recherche}%,categorie.ilike.%${recherche}%`,
-        );
+      if (recherche.trim()) {
+        const match = recherche.trim().replace(/[\\%_]/g, "\\$&");
+        const pattern = JSON.stringify(`%${match}%`);
+        const conditions = ["titre", "auteur", "isbn", "categorie"].map(field => `${field}.ilike.${pattern}`);
+        for (const isbn of isbnVariants(recherche)) conditions.push(`isbn.eq.${isbn}`);
+        query = query.or(conditions.join(","));
       }
 
       // Server-side status filter
@@ -415,16 +459,26 @@ export default function Livres() {
           query = query.order("date_ajout", { ascending: false });
       }
 
-      query = query.range(from, to);
+      query = query.order("id").range(from, to);
 
       const { data, error: err, count } = await query;
       if (request !== bookRequest.current) return;
+      if (page > 1 && (err?.code === "PGRST103" || (!err && !data?.length))) {
+        setPage(Math.max(1, Math.min(page - 1, Math.ceil((count || 0) / pageSize))));
+        return;
+      }
       if (err) throw err;
+      const visibleIds = new Set((data || []).map(row => row.id));
+      setSelectedIds(prev => prev.size ? new Set([...prev].filter(id => visibleIds.has(id))) : prev);
+      setCatalogueError("");
       setLivres(data || []);
       setTotalCount(count || 0);
     } catch (err) {
       if (request === bookRequest.current) {
-        setError("Impossible de charger les livres : " + err.message);
+        setCatalogueError("Impossible de charger les livres. " + err.message);
+        setSelectedIds(new Set());
+        setConfirmBulk(false);
+        if (!background) { setLivres([]); setTotalCount(0); }
       }
     } finally {
       if (request === bookRequest.current) setLoading(false);
@@ -435,7 +489,7 @@ export default function Livres() {
 
   const fetchBorrowCounts = async () => {
     try {
-      const { data } = await supabase.from("bibli_prets").select("livre_id");
+      const data = await readAllRows(() => supabase.from("bibli_prets").select("id, livre_id", { count: "exact" }));
       const counts = {};
       (data || []).forEach((p) => {
         counts[p.livre_id] = (counts[p.livre_id] || 0) + 1;
@@ -462,12 +516,7 @@ export default function Livres() {
         contentType: blob.type || "image/jpeg",
         cacheControl: "86400",
       });
-    if (error)
-      throw new Error(
-        "Upload image échoué : " +
-          error.message +
-          " (créez un bucket public nommé 'covers' dans Supabase Storage)",
-      );
+    if (error) throw new Error("Envoi de la couverture impossible. " + error.message);
     const { data } = supabase.storage.from("bibli-covers").getPublicUrl(path);
     return data.publicUrl;
   };
@@ -481,11 +530,12 @@ export default function Livres() {
       maxWidthOrHeight: 1400,
     });
     const ext = imageExtension(compressed);
-    const filename = `cover_${Date.now()}.${ext}`;
+    const filename = `cover_${crypto.randomUUID()}.${ext}`;
     return { blob: compressed, path: filename };
   };
 
   const removePendingBook = async (pendingBook) => {
+    if (!canDelete) throw new Error("Droit de suppression nécessaire.");
     const paths = [pendingBook.cover_path, pendingBook.evidence_path].filter(Boolean);
     if (paths.length) {
       const { error: storageError } = await supabase.storage
@@ -493,121 +543,45 @@ export default function Livres() {
         .remove(paths);
       if (storageError) throw storageError;
     }
-    const { error: recordError } = await supabase
+    const { data: removed, error: recordError } = await supabase
       .from("bibli_pending_books")
       .delete()
-      .eq("id", pendingBook.id);
+      .eq("id", pendingBook.id).select("id");
     if (recordError) throw recordError;
+    if (removed?.[0]?.id !== pendingBook.id) throw new Error("Fiche absente ou autorisation insuffisante.");
   };
 
   const handleAddBook = async (bookData) => {
-    try {
-      // Ne transmettre que les colonnes prises en charge par bibli_livres.
-      const { data: catalogBook, error: validationError } = parseOrMessage(externalBookSchema, {
-        titre: bookData.titre?.trim() || "Livre sans titre",
-        sous_titre: bookData.sous_titre || null,
-        auteur: bookData.auteur || null,
-        isbn: bookData.isbn || null,
-        editeur: bookData.editeur || null,
-        annee: bookData.annee || null,
-        langue: bookData.langue || null,
-        categorie: bookData.categorie || null,
-        tags: Array.isArray(bookData.tags) ? bookData.tags : [],
-        resume: bookData.resume || null,
-        description: bookData.description || null,
-        emplacement: bookData.emplacement || null,
-        nb_pages: bookData.nb_pages ?? null,
-        couverture_url: bookData.couverture_url || null,
-      });
-      if (validationError) {
-        setError(validationError);
-        return;
-      }
-      if (!catalogBook.categorie?.trim()) {
-        setError("Choisissez une catégorie avant d'ajouter le livre.");
-        return;
-      }
-      // Duplicate detection: check by ISBN or exact title+author
-      if (catalogBook.isbn) {
-        const { data: existing } = await supabase
-          .from("bibli_livres")
-          .select("id, titre, isbn")
-          .eq("isbn", catalogBook.isbn)
-          .limit(1);
-        if (existing?.length) {
-          setError(
-            `Doublon détecté : « ${existing[0].titre} » a déjà cet ISBN (${catalogBook.isbn}).`,
-          );
-          return;
-        }
-      }
-      if (catalogBook.titre) {
-        const { data: byTitle } = await supabase
-          .from("bibli_livres")
-          .select("id, titre, auteur")
-          .ilike("titre", catalogBook.titre);
-        const dup = byTitle?.find(
-          (l) =>
-            l.auteur?.toLowerCase() === (catalogBook.auteur || "").toLowerCase(),
-        );
-        if (dup) {
-          setError(
-            `Doublon possible : « ${dup.titre} » du même auteur existe déjà.`,
-          );
-          return;
-        }
-      }
-
-      const payload = {
-        ...catalogBook,
-        statut: "disponible",
-        disponible: true,
-        nb_exemplaires: 1,
-      };
-      const { error: err } = await supabase.from("bibli_livres").insert([payload]);
-      if (err) {
-        if (err.code === "23505")
-          setError("Ce livre (ISBN) existe déjà dans la base.");
-        else throw err;
-        return;
-      }
-      await logActivity({
-        action_type: "livre_ajoute",
-        description: `Livre « ${bookData.titre} » ajouté (ISBN: ${bookData.isbn || "—"} | Auteur: ${bookData.auteur || "—"} | Catégorie: ${bookData.categorie || "—"} | Langue: ${bookData.langue || "—"} | Année: ${bookData.annee || "—"})`,
-        user_info: session?.username || "",
-      });
-      setError("");
-      await fetchLivres();
-      await fetchCategories();
-    } catch (err) {
-      if (shouldQueueWriteError(err)) {
-        await enqueueOfflineAction({
-          type: "book:create",
-          label: `Livre : ${bookData.titre || "sans titre"}`,
-          payload: {
-            titre: bookData.titre?.trim() || "Livre sans titre",
-            auteur: bookData.auteur || null,
-            isbn: bookData.isbn || null,
-            editeur: bookData.editeur || null,
-            annee: bookData.annee || null,
-            langue: bookData.langue || null,
-            categorie: bookData.categorie || null,
-            tags: Array.isArray(bookData.tags) ? bookData.tags : [],
-            resume: bookData.resume || null,
-            description: bookData.description || null,
-            emplacement: bookData.emplacement || null,
-            nb_pages: bookData.nb_pages ?? null,
-            couverture_url: bookData.couverture_url || null,
-            statut: "disponible",
-            disponible: true,
-            nb_exemplaires: 1,
-          },
-        });
-        setError("Supabase est indisponible : le livre est sauvegardé localement et sera synchronisé plus tard.");
-        return;
-      }
-      setError("Erreur lors de l'ajout : " + err.message);
+    const { data: catalogBook, error: validationError } = parseOrMessage(externalBookSchema, bookData);
+    if (validationError || !catalogBook.categorie?.trim()) {
+      setError(validationError || "Choisissez une catégorie avant d’ajouter le livre.");
+      return;
     }
+    const payload = {
+      ...catalogBook, id: crypto.randomUUID(), statut: "disponible", disponible: true, nb_exemplaires: 1,
+    };
+    setError("");
+    try {
+      const existing = await findExistingBook(catalogBook);
+      if (existing) return { existing };
+      const { error: err } = await supabase.from("bibli_livres").insert([payload]);
+      if (err?.code === "23505") {
+        const concurrent = await findExistingBook(catalogBook);
+        if (concurrent) return { existing: concurrent };
+      }
+      if (err) throw err;
+    } catch (err) {
+      if (!shouldQueueWriteError(err)) throw err;
+      await enqueueOfflineAction({ type: "book:create", label: `Livre : ${catalogBook.titre}`, payload });
+      return { saved: true, offline: true };
+    }
+    await logActivity({
+      action_type: "livre_ajoute",
+      description: `Livre « ${catalogBook.titre} » ajouté (ISBN: ${catalogBook.isbn || "—"} | Catégorie: ${catalogBook.categorie})`,
+      user_info: session?.username || "",
+    });
+    await Promise.all([fetchLivres(), fetchCategories(), fetchShelves()]);
+    return { saved: true };
   };
 
   const handleCameraScan = async (raw) => {
@@ -626,7 +600,7 @@ export default function Livres() {
 
   const handleManualAdd = async (e) => {
     e.preventDefault();
-    if (!manualForm.titre.trim()) return;
+    if (manualLoading || !manualForm.titre.trim()) return;
     const categorie = resolveCategorySelection(
       manualForm.categorie,
       manualCustomCategory,
@@ -636,60 +610,25 @@ export default function Livres() {
       return;
     }
     const bookInput = { ...manualForm, categorie };
+    const { data: validatedBook, error: validationError } = parseOrMessage(bookSchema, {
+      ...bookInput,
+      tags: bookInput.tags.split(",").map(t => t.trim()).filter(Boolean),
+    });
+    if (validationError) return setError(validationError);
+    const id = crypto.randomUUID();
+    let queuedCover = null;
+    let committed = false;
     setManualLoading(true);
     setError("");
     try {
-      // Duplicate detection
-      if (bookInput.isbn) {
-        const { data: existing } = await supabase
-          .from("bibli_livres")
-          .select("id, titre, isbn")
-          .eq("isbn", bookInput.isbn.trim())
-          .limit(1);
-        if (existing?.length) {
-          setError(
-            `Doublon détecté : « ${existing[0].titre} » a déjà cet ISBN (${bookInput.isbn}).`,
-          );
-          setManualLoading(false);
-          return;
-        }
-      }
-
-      const tagsArray = bookInput.tags
-        ? bookInput.tags
-            .split(",")
-            .map((t) => t.trim())
-            .filter(Boolean)
-        : [];
-      const { data: validatedBook, error: validationError } = parseOrMessage(bookSchema, {
-        ...bookInput,
-        tags: tagsArray,
-      });
-      if (validationError) {
-        setError(validationError);
-        setManualLoading(false);
+      const existing = await findExistingBook(validatedBook);
+      if (existing) {
+        setShowManualForm(false);
+        setCopyBook(existing);
+        if (pendingToAdd) setError("Cette édition existe déjà. Vérifiez l’exemplaire avant de retirer la fiche des livres à identifier.");
         return;
       }
-      if (validatedBook.titre) {
-        const { data: byTitle } = await supabase
-          .from("bibli_livres")
-          .select("id, titre, auteur")
-          .ilike("titre", validatedBook.titre);
-        const duplicate = byTitle?.find(
-          (book) =>
-            book.auteur?.toLowerCase() ===
-            (validatedBook.auteur || "").toLowerCase(),
-        );
-        if (duplicate) {
-          setError(
-            `Doublon possible : « ${duplicate.titre} » du même auteur existe déjà.`,
-          );
-          setManualLoading(false);
-          return;
-        }
-      }
       let couverture_url = validatedBook.couverture_url;
-      let queuedCover = null;
       if (manualImageFile) {
         queuedCover = await prepareCoverUpload(manualImageFile);
         const { error: uploadError } = await supabase.storage
@@ -705,12 +644,14 @@ export default function Livres() {
 
       const payload = {
         ...validatedBook,
+        id,
         tags: validatedBook.tags || [],
         disponible: validatedBook.statut === "disponible",
         couverture_url: couverture_url || null,
       };
       const { data: createdBook, error: err } = await supabase.from("bibli_livres").insert([payload]).select("id").single();
       if (err) throw err;
+      committed = true;
       let pendingCleanupError = "";
       if (pendingToAdd && createdBook?.id) {
         try {
@@ -737,35 +678,25 @@ export default function Livres() {
       await fetchCategories();
       await fetchPendingCount();
     } catch (err) {
-      if (shouldQueueWriteError(err)) {
-        const tagsArray = bookInput.tags
-          ? bookInput.tags.split(",").map((t) => t.trim()).filter(Boolean)
-          : [];
-        const { data: validatedBook } = parseOrMessage(bookSchema, {
-          ...bookInput,
-          tags: tagsArray,
-        });
-        let coverFile = null;
-        if (manualImageFile) {
-          coverFile = await prepareCoverUpload(manualImageFile);
+      if (!committed && shouldQueueWriteError(err)) {
+        try {
+          const coverFile = queuedCover || (manualImageFile && await prepareCoverUpload(manualImageFile));
+          await enqueueOfflineAction({
+            type: "book:create",
+            label: `Livre manuel : ${validatedBook.titre}`,
+            payload: { ...validatedBook, id, disponible: validatedBook.statut === "disponible" },
+            files: coverFile ? { cover: coverFile } : {},
+          });
+          setShowManualForm(false);
+          setManualForm(emptyManualForm);
+          setManualCustomCategory("");
+          setManualImageFile(null);
+          setManualImagePreview(null);
+          setPendingToAdd(null);
+          setError("Le livre est sauvegardé sur cet appareil et sera synchronisé plus tard." + (pendingToAdd ? " Vérifiez ensuite sa fiche dans « À identifier »." : ""));
+        } catch (queueError) {
+          setError("Sauvegarde locale impossible. " + queueError.message);
         }
-        await enqueueOfflineAction({
-          type: "book:create",
-          label: `Livre manuel : ${validatedBook?.titre || bookInput.titre || "sans titre"}`,
-          payload: {
-            ...validatedBook,
-            tags: validatedBook?.tags || [],
-            disponible: validatedBook?.statut === "disponible",
-            couverture_url: validatedBook?.couverture_url || null,
-          },
-          files: coverFile ? { cover: coverFile } : {},
-        });
-        setShowManualForm(false);
-        setManualForm(emptyManualForm);
-        setManualCustomCategory("");
-        setManualImageFile(null);
-        setManualImagePreview(null);
-        setError("Supabase/Storage est indisponible : le livre est sauvegardé localement et sera synchronisé plus tard.");
         return;
       }
       setError("Erreur lors de l'ajout manuel : " + err.message);
@@ -775,52 +706,31 @@ export default function Livres() {
   };
 
   const handleDeleteConfirmed = async () => {
-    if (!confirmDelete) return;
+    if (!confirmDelete || !canDelete) return;
     const id = confirmDelete;
     setConfirmDelete(null);
     try {
       const livre = livres.find((l) => l.id === id);
-      const { error: err } = await supabase
+      const { data: modified, error: err } = await supabase
         .from("bibli_livres")
         .delete()
-        .eq("id", id);
+        .eq("id", id).select("id");
       if (err) throw err;
+      if (modified?.[0]?.id !== id) throw new Error("Fiche absente ou autorisation insuffisante.");
       await logActivity({
         action_type: "livre_supprime",
         description: `Livre « ${livre?.titre || id} » supprimé (ISBN: ${livre?.isbn || "—"} | Auteur: ${livre?.auteur || "—"} | Catégorie: ${livre?.categorie || "—"} | Éditeur: ${livre?.editeur || "—"} | Année: ${livre?.annee || "—"} | Exemplaires: ${livre?.nb_exemplaires || "—"})`,
         user_info: session?.username || "",
       });
-      setLivres((prev) => prev.filter((l) => l.id !== id));
+      await fetchLivres();
     } catch (err) {
       setError("Erreur lors de la suppression : " + err.message);
     }
   };
 
-  const handleDuplicate = async (livre) => {
-    try {
-      const duplicate = catalogInsertPayload({
-        ...livre,
-        titre: `${livre.titre} (Copie)`,
-        disponible: true,
-        statut: "disponible",
-        isbn: null,
-        nb_exemplaires: Number(livre.nb_exemplaires) || 1,
-        tags: Array.isArray(livre.tags) ? livre.tags : [],
-      });
-      const { error: err } = await supabase.from("bibli_livres").insert([
-        duplicate,
-      ]);
-      if (err) throw err;
-      await logActivity({
-        action_type: "livre_ajoute",
-        description: `Livre « ${livre.titre} » dupliqué`,
-        user_info: session?.username || "",
-      });
-      await fetchLivres();
-      await fetchCategories();
-    } catch (err) {
-      setError("Erreur lors de la duplication : " + err.message);
-    }
+  const handleDuplicate = (livre) => {
+    setError("");
+    setCopyBook(livre);
   };
 
   const handleCreatePretFromLivre = (livre) => {
@@ -847,8 +757,8 @@ export default function Livres() {
         : livre.tags || "",
       resume: livre.resume || "",
       description: livre.description || "",
-      emplacement: livre.emplacement || "",
-      nb_pages: livre.nb_pages ?? "",
+      emplacement: formatShelfLocation(livre.emplacement) || "",
+
       nb_exemplaires: livre.nb_exemplaires ?? 1,
       statut: normaliseStatut(
         livre.statut || (livre.disponible ? "disponible" : "emprunte"),
@@ -859,7 +769,7 @@ export default function Livres() {
 
   const handleEditSave = async (e) => {
     e.preventDefault();
-    if (!editLivre) return;
+    if (!canEdit || !editLivre || editLoading) return;
     setEditLoading(true);
     setError("");
     try {
@@ -892,6 +802,10 @@ export default function Livres() {
         setEditLoading(false);
         return;
       }
+      if (validatedBook.isbn && validatedBook.isbn !== normalizeISBN(editLivre.isbn)
+        && await findExistingBook(validatedBook, editLivre.id)) {
+        throw new Error("Cet ISBN appartient déjà à une autre fiche.");
+      }
       if (editImageFile) couverture_url = await uploadCover(editImageFile);
 
       const updateData = {
@@ -901,11 +815,11 @@ export default function Livres() {
         disponible,
       };
 
-      const { error: err } = await supabase
-        .from("bibli_livres")
-        .update(updateData)
-        .eq("id", editLivre.id);
+      let update = supabase.from("bibli_livres").update(updateData).eq("id", editLivre.id);
+      if (editLivre.updated_at) update = update.eq("updated_at", editLivre.updated_at);
+      const { data: saved, error: err } = await update.select("id");
       if (err) throw err;
+      if (saved?.[0]?.id !== editLivre.id) throw new Error("La fiche a changé ou n’est plus modifiable. Rouvrez-la avant de réessayer.");
 
       await logActivity({
         action_type: "livre_modifie",
@@ -921,14 +835,8 @@ export default function Livres() {
       await fetchCategories();
     } catch (err) {
       const msg = err?.message || String(err);
-      if (
-        msg.includes("NetworkError") ||
-        msg.includes("Failed to fetch") ||
-        msg.includes("column")
-      ) {
-        setError(
-          "Erreur de mise à jour — Assurez-vous d'avoir exécuté le script src/sql/migration.sql dans Supabase.",
-        );
+      if (shouldQueueWriteError(err)) {
+        setError("Connexion indisponible. Gardez cette fenêtre ouverte et réessayez après reconnexion.");
       } else {
         setError("Erreur lors de la modification : " + msg);
       }
@@ -952,7 +860,11 @@ export default function Livres() {
   };
 
   const handleExport = async (format) => {
-    const { data } = await supabase.from("bibli_livres").select("*");
+    const data = await readAllRows(() => supabase.from("bibli_livres").select(
+      "id, isbn, titre, auteur, editeur, annee, langue, categorie, tags, statut, disponible, emplacement, nb_exemplaires, date_ajout, resume, description, couverture_url, sous_titre",
+      { count: "exact" },
+    ));
+    if (!data.length) throw new Error("Le catalogue est vide.");
     const rows = (data || []).map((l) => ({
       ISBN: l.isbn,
       Titre: l.titre,
@@ -966,7 +878,11 @@ export default function Livres() {
         STATUT_LABEL[l.statut] ||
         l.statut ||
         (l.disponible ? "Disponible" : "Emprunté"),
-      Emplacement: l.emplacement || "",
+      Emplacement: formatShelfLocation(l.emplacement) || "",
+      Sous_titre: l.sous_titre || "",
+      Resume: l.resume || "",
+      Description: l.description || "",
+      Couverture_url: l.couverture_url || "",
       Exemplaires: l.nb_exemplaires || 1,
       "Date ajout": l.date_ajout
         ? new Date(l.date_ajout).toLocaleDateString("fr-FR")
@@ -979,15 +895,32 @@ export default function Livres() {
   };
 
   // ── CSV Import handlers ──
+  const closeImport = () => {
+    if (importLoading) return;
+    setShowImportModal(false);
+    setError("");
+    setCsvRows([]);
+    setImportSuccess(null);
+  };
+
   const handleCsvFileChange = (e) => {
     const file = e.target.files[0];
-    if (!file) return;
+    if (!file || importLoading) return;
+    e.target.value = "";
+    setError("");
+    setCsvRows([]);
     setImportSuccess(null);
+    setImportLoading(true);
     Papa.parse(file, {
       header: true,
-      skipEmptyLines: true,
-      transformHeader: (h) => h.trim().toLowerCase(),
+      skipEmptyLines: "greedy",
+      transformHeader: (h) => h.trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase(),
+      error: () => { setImportLoading(false); setError("Impossible de lire ce fichier CSV."); },
       complete: (results) => {
+        setImportLoading(false);
+        if (!results.meta?.fields?.includes("titre")) return setError("La colonne « titre » est obligatoire.");
+        if (Object.keys(results.meta.renamedHeaders || {}).length) return setError("En-têtes en double dans le fichier CSV.");
+        if (!results.data?.length) return setError("Aucune ligne à importer.");
         if (results.errors?.length) {
           setError(`CSV invalide : ${results.errors[0].message}`);
           setCsvRows([]);
@@ -999,7 +932,7 @@ export default function Livres() {
   };
 
   const handleCsvImport = async () => {
-    if (!csvRows.length) return;
+    if (!csvRows.length || importLoading) return;
     setImportLoading(true);
     setError("");
     try {
@@ -1010,12 +943,16 @@ export default function Livres() {
       const candidates = csvRows.flatMap((row, index) => {
         const originalCategory = row.categorie?.trim() || "";
         const category = resolveCategorySelection(originalCategory);
-        if (originalCategory && !category) {
+        if (!category || category.length > 80) {
           invalidRows.push(`ligne ${index + 2} : indiquez une catégorie précise`);
           return [];
         }
         const { data, error: validationError } = parseOrMessage(bookSchema, {
           titre: row.titre || "",
+          sous_titre: row.sous_titre || null,
+          resume: row.resume || null,
+          description: row.description || null,
+          couverture_url: row.couverture_url || null,
           auteur: row.auteur || null,
           isbn: row.isbn || null,
           editeur: row.editeur || null,
@@ -1027,16 +964,15 @@ export default function Livres() {
             category ||
             null,
           emplacement: row.emplacement || null,
-          tags: [],
-          disponible: true,
-          statut: "disponible",
-          nb_exemplaires: 1,
+          tags: (row.tags || "").split(",").map(tag => tag.trim()).filter(Boolean),
+          statut: normaliseStatut(row.statut?.trim()),
+          nb_exemplaires: row.nb_exemplaires || row.exemplaires || 1,
         });
         if (validationError) {
           invalidRows.push(`ligne ${index + 2} : ${validationError}`);
           return [];
         }
-        return [{ ...data, disponible: true, statut: "disponible" }];
+        return [{ ...data, disponible: data.statut === "disponible" }];
       });
       if (invalidRows.length) {
         throw new Error(`Corrigez ${invalidRows.slice(0, 3).join(" ; ")}${invalidRows.length > 3 ? "…" : ""}`);
@@ -1054,7 +990,7 @@ export default function Livres() {
       }
 
       const existingIsbns = new Set();
-      const isbns = [...seenIsbns];
+      const isbns = [...seenIsbns].flatMap(isbnVariants);
       const LOOKUP_CHUNK = 100;
       for (let i = 0; i < isbns.length; i += LOOKUP_CHUNK) {
         const { data: existing, error: existingError } = await supabase
@@ -1062,7 +998,7 @@ export default function Livres() {
           .select("isbn")
           .in("isbn", isbns.slice(i, i + LOOKUP_CHUNK));
         if (existingError) throw existingError;
-        existing?.forEach((book) => existingIsbns.add(book.isbn));
+        existing?.forEach((book) => existingIsbns.add(normalizeISBN(book.isbn)));
       }
       const toInsert = candidates.filter((book) => !book.isbn || !existingIsbns.has(book.isbn));
       const skipped = candidates.length - toInsert.length;
@@ -1071,15 +1007,10 @@ export default function Livres() {
         return;
       }
 
-      // Batch insert in chunks of 100
-      const CHUNK = 100;
-      let inserted = 0;
-      for (let i = 0; i < toInsert.length; i += CHUNK) {
-        const chunk = toInsert.slice(i, i + CHUNK);
-        const { error: err } = await supabase.from("bibli_livres").insert(chunk);
-        if (err) throw err;
-        inserted += chunk.length;
-      }
+      // Une seule transaction évite un import à moitié terminé en cas de panne.
+      const { error: insertError } = await supabase.from("bibli_livres").insert(toInsert);
+      if (insertError) throw insertError;
+      const inserted = toInsert.length;
 
       await logActivity({
         action_type: "livre_ajoute",
@@ -1110,14 +1041,16 @@ export default function Livres() {
   };
 
   const fetchShelves = async () => {
+    const request = ++shelfRequest.current;
     const { data, error: shelfError } = await supabase.rpc("bibli_used_book_shelves");
+    if (request !== shelfRequest.current) return;
     if (shelfError) {
       setShelvesError(true);
       return;
     }
 
     const usedShelves = data || [];
-    setShelves(usedShelves);
+    setShelves(current => JSON.stringify(current) === JSON.stringify(usedShelves) ? current : usedShelves);
     setShelvesError(false);
     setFiltreEtagere((current) =>
       usedShelves.some(({ shelf }) => shelf === current) ? current : "",
@@ -1152,13 +1085,15 @@ export default function Livres() {
         </div>
         <div className="grid w-full max-w-2xl grid-cols-2 justify-center gap-3 sm:flex sm:flex-wrap sm:items-center sm:justify-center">
           <button
-            onClick={() => setShowExportModal(true)}
+            onClick={() => { setError(""); setShowExportModal(true); }}
             className="min-h-12 justify-center px-5 py-3 bg-white/10 hover:bg-white/20 text-biblio-text rounded-xl font-semibold transition-colors flex items-center gap-2 text-base"
           >
             <Download className="w-5 h-5" /> Export
           </button>
+          {canAdd && <>
           <button
             onClick={() => {
+              setError("");
               setCsvRows([]);
               setImportSuccess(null);
               setShowImportModal(true);
@@ -1182,6 +1117,10 @@ export default function Livres() {
           <button
             onClick={() => {
               setPendingToAdd(null);
+              setManualForm(emptyManualForm);
+              setManualCustomCategory("");
+              setManualImageFile(null);
+              setManualImagePreview(null);
               setError("");
               setShowManualForm(true);
             }}
@@ -1189,27 +1128,32 @@ export default function Livres() {
           >
             <PlusCircle className="w-5 h-5" /> Ajouter manuellement
           </button>
+          </>}
         </div>
       </div>
 
-      <SearchISBN
+      {canAdd && <SearchISBN
+        defaultBook={copyBook}
         onBookFound={handleAddBook}
-        onCopyAdded={fetchLivres}
+        onCopyAdded={() => { fetchLivres(); fetchShelves(); }}
+        canAddCopy={canEdit}
         categories={selectableCategories}
         defaultIsbn={scannedIsbn}
-        onDefaultIsbnUsed={() => setScannedIsbn(null)}
+        onDefaultIsbnUsed={() => { setScannedIsbn(null); setCopyBook(null); }}
         onUnresolved={(raw) => {
           setUnresolvedRawScan(raw);
           setShowUnresolvedBook(true);
         }}
-      />
+      />}
 
-      {error && !showManualForm && !editLivre && (
+      {error && !showManualForm && !editLivre && !showImportModal && (
         <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           {error}
         </div>
       )}
+
+      {catalogueError && <p role="alert" className="text-sm text-biblio-danger">{catalogueError} <button type="button" className="underline" onClick={() => fetchLivres()}>Réessayer</button></p>}
 
       {/* ── Search + status filters ── */}
       <div className="flex flex-col sm:flex-row gap-3">
@@ -1217,6 +1161,7 @@ export default function Livres() {
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-biblio-muted" />
           <input
             type="text"
+            aria-label="Rechercher dans le catalogue"
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
             placeholder="Rechercher (titre, auteur, ISBN, catégorie)..."
@@ -1296,6 +1241,7 @@ export default function Livres() {
           {/* Sort select */}
           <div className="relative">
             <select
+              aria-label="Trier les livres"
               value={tri}
               onChange={(e) => setTri(e.target.value)}
               className="appearance-none bg-white/5 border border-white/10 rounded-lg pl-3 pr-8 py-2 text-sm text-biblio-text focus:outline-none focus:ring-2 focus:ring-biblio-accent cursor-pointer"
@@ -1318,7 +1264,7 @@ export default function Livres() {
                   ? "bg-biblio-accent text-white"
                   : "text-biblio-muted hover:text-biblio-text"
               }`}
-              title="Vue grille"
+              title="Vue grille" aria-pressed={vue === "grille"}
             >
               <LayoutGrid className="w-4 h-4" />
             </button>
@@ -1329,7 +1275,7 @@ export default function Livres() {
                   ? "bg-biblio-accent text-white"
                   : "text-biblio-muted hover:text-biblio-text"
               }`}
-              title="Vue liste"
+              title="Vue liste" aria-pressed={vue === "liste"}
             >
               <List className="w-4 h-4" />
             </button>
@@ -1366,7 +1312,8 @@ export default function Livres() {
               }}
               className="text-xs bg-white/10 border border-white/10 rounded px-2 py-1 text-biblio-text"
               defaultValue=""
-              disabled={bulkLoading}
+              aria-label="Changer le statut des livres sélectionnés"
+              disabled={bulkLoading || !canEdit}
             >
               <option value="" disabled>
                 Changer statut…
@@ -1378,8 +1325,8 @@ export default function Livres() {
               ))}
             </select>
             <button
-              onClick={handleBulkDelete}
-              disabled={bulkLoading}
+              onClick={() => setConfirmBulk(true)}
+              disabled={bulkLoading || !canDelete}
               className="text-xs px-3 py-1 rounded bg-biblio-danger/20 text-biblio-danger hover:bg-biblio-danger/30 transition-colors flex items-center gap-1 disabled:opacity-50"
             >
               <Trash2 className="w-3 h-3" />
@@ -1394,7 +1341,7 @@ export default function Livres() {
         <div className="flex justify-center py-12">
           <Loader2 className="w-8 h-8 animate-spin text-biblio-accent" />
         </div>
-      ) : livresFiltres.length === 0 ? (
+      ) : catalogueError && !livresFiltres.length ? null : livresFiltres.length === 0 ? (
         <div className="text-center py-12 text-biblio-muted">
           {searchInput || filtreStatut !== "tous" || filtreCategorie || filtreEtagere
             ? "Aucun livre ne correspond à votre recherche."
@@ -1407,12 +1354,12 @@ export default function Livres() {
               <LivreCard
                 key={livre.id}
                 livre={livre}
-                onDelete={(id) => setConfirmDelete(id)}
-                onEdit={openEdit}
-                onHistorique={openHistorique}
+                onDelete={canDelete ? setConfirmDelete : undefined}
+                onEdit={canEdit ? openEdit : undefined}
+                onHistorique={can("prets_voir") ? openHistorique : undefined}
                 onQrCode={(l) => setQrLivre(l)}
-                onDuplicate={handleDuplicate}
-                onCreatePret={handleCreatePretFromLivre}
+                onDuplicate={canAdd && canEdit ? handleDuplicate : undefined}
+                onCreatePret={can("prets_creer") ? handleCreatePretFromLivre : undefined}
                 borrowCount={borrowCounts[livre.id]}
               />
             ))}
@@ -1429,6 +1376,7 @@ export default function Livres() {
                     <th className="px-3 py-3 w-8">
                       <input
                         type="checkbox"
+                        aria-label="Sélectionner tous les livres de cette page"
                         checked={
                           livres.length > 0 &&
                           selectedIds.size === livres.length
@@ -1438,7 +1386,7 @@ export default function Livres() {
                       />
                     </th>
                     <th className="px-4 py-3 text-xs font-medium text-biblio-muted w-12">
-                      Cover
+                      Couverture
                     </th>
                     <th className="px-4 py-3 text-xs font-medium text-biblio-muted">
                       Titre
@@ -1477,6 +1425,7 @@ export default function Livres() {
                         <td className="px-3 py-2">
                           <input
                             type="checkbox"
+                            aria-label={`Sélectionner ${livre.titre}`}
                             checked={selectedIds.has(livre.id)}
                             onChange={() => toggleSelect(livre.id)}
                             className="rounded accent-biblio-accent"
@@ -1486,6 +1435,7 @@ export default function Livres() {
                         <td className="px-4 py-2">
                           {livre.couverture_url ? (
                             <img
+                              loading="lazy" decoding="async"
                               src={livre.couverture_url}
                               alt=""
                               className="w-8 h-10 object-contain rounded"
@@ -1547,7 +1497,8 @@ export default function Livres() {
                             <button
                               onClick={() => handleDuplicate(livre)}
                               className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-text hover:bg-white/10 transition-colors"
-                              title="Dupliquer"
+                              title="Ajouter un exemplaire"
+                              disabled={!canAdd || !canEdit}
                             >
                               <FileText className="w-3.5 h-3.5" />
                             </button>
@@ -1555,6 +1506,7 @@ export default function Livres() {
                               onClick={() => openEdit(livre)}
                               className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-text hover:bg-white/10 transition-colors"
                               title="Modifier"
+                              disabled={!canEdit}
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
@@ -1562,6 +1514,7 @@ export default function Livres() {
                               onClick={() => setConfirmDelete(livre.id)}
                               className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-danger hover:bg-biblio-danger/10 transition-colors"
                               title="Supprimer"
+                              disabled={!canDelete}
                             >
                               <X className="w-3.5 h-3.5" />
                             </button>
@@ -1579,7 +1532,7 @@ export default function Livres() {
       )}
 
       {/* ── MODAL : Ajout manuel ── */}
-      <AnimatePresence>{showManualForm && (
+      <AnimatePresence>{canAdd && showManualForm && (
         <MotionOverlay className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm overflow-y-auto py-8 px-4">
           <div data-motion-panel className="bg-biblio-card rounded-2xl border border-white/10 w-full max-w-2xl shadow-2xl">
             <div className="flex items-center justify-between px-6 py-5 border-b border-white/10">
@@ -1588,7 +1541,10 @@ export default function Livres() {
                 livre manuellement
               </h2>
               <button
+                aria-label="Fermer l’ajout manuel"
+                disabled={manualLoading}
                 onClick={() => {
+                  if (manualLoading) return;
                   setShowManualForm(false);
                   setManualImagePreview(null);
                   setManualImageFile(null);
@@ -1623,6 +1579,7 @@ export default function Livres() {
                         Ou entrer une URL
                       </p>
                       <input
+                        aria-label="URL de la couverture"
                         value={manualForm.couverture_url}
                         onChange={(e) =>
                           setManualForm({
@@ -1700,7 +1657,7 @@ export default function Livres() {
                     className={INPUT_CLASS}
                   />
                 </Field>
-                <Field label="Catégorie">
+                <Field label="Catégorie *">
                   <select
                     value={manualForm.categorie}
                     onChange={(e) => {
@@ -1720,6 +1677,7 @@ export default function Livres() {
                   </select>
                   {manualForm.categorie === CREATE_CATEGORY && (
                     <input
+                      aria-label="Nom de la nouvelle catégorie"
                       value={manualCustomCategory}
                       onChange={(e) => setManualCustomCategory(e.target.value)}
                       placeholder="Nom de la nouvelle catégorie"
@@ -1738,8 +1696,8 @@ export default function Livres() {
                     className={INPUT_CLASS}
                   />
                 </Field>
-                <Field label="Emplacement">
-                  <input
+                <Field label="Étagère *">
+                  <input required autoCapitalize="characters"
                     value={manualForm.emplacement}
                     onChange={(e) =>
                       setManualForm({
@@ -1747,7 +1705,7 @@ export default function Livres() {
                         emplacement: e.target.value,
                       })
                     }
-                    placeholder="ex: Étagère A3"
+                    placeholder="A1 à E5"
                     className={INPUT_CLASS}
                   />
                 </Field>
@@ -1761,17 +1719,6 @@ export default function Livres() {
                         ...manualForm,
                         nb_exemplaires: e.target.value,
                       })
-                    }
-                    className={INPUT_CLASS}
-                  />
-                </Field>
-                <Field label="Nombre de pages">
-                  <input
-                    type="number"
-                    min="1"
-                    value={manualForm.nb_pages}
-                    onChange={(e) =>
-                      setManualForm({ ...manualForm, nb_pages: e.target.value })
                     }
                     className={INPUT_CLASS}
                   />
@@ -1821,6 +1768,7 @@ export default function Livres() {
                 </button>
                 <button
                   type="button"
+                  disabled={manualLoading}
                   onClick={() => {
                     setShowManualForm(false);
                     setManualImagePreview(null);
@@ -1838,7 +1786,7 @@ export default function Livres() {
       )}</AnimatePresence>
 
       {/* ── MODAL : Édition livre ── */}
-      <AnimatePresence>{editLivre && (
+      <AnimatePresence>{canEdit && editLivre && (
         <MotionOverlay className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm overflow-y-auto py-8 px-4">
           <div data-motion-panel className="bg-biblio-card rounded-2xl border border-white/10 w-full max-w-2xl shadow-2xl">
             <div className="flex items-center justify-between px-6 py-5 border-b border-white/10">
@@ -1847,7 +1795,9 @@ export default function Livres() {
                 livre
               </h2>
               <button
-                onClick={() => setEditLivre(null)}
+                aria-label="Fermer la modification"
+                disabled={editLoading}
+                onClick={() => { setEditLivre(null); setEditImagePreview(null); setEditImageFile(null); }}
                 className="text-biblio-muted hover:text-biblio-text"
               >
                 <X className="w-5 h-5" />
@@ -1869,9 +1819,11 @@ export default function Livres() {
                       {editImagePreview && (
                         <button
                           type="button"
+                          aria-label="Annuler le changement de couverture"
                           onClick={() => {
                             setEditImageFile(null);
                             setEditImagePreview(null);
+                            setEditImagePreviewError(false);
                           }}
                           className="absolute -top-2 -right-2 bg-biblio-danger rounded-full p-0.5"
                         >
@@ -1881,32 +1833,31 @@ export default function Livres() {
                     </div>
                   )}
                   <div className="flex-1 min-w-[180px] space-y-2">
-                    <label className="flex items-center gap-2 px-3 py-2 bg-white/5 border border-white/10 rounded-lg cursor-pointer hover:bg-white/10 text-sm text-biblio-muted transition-colors">
+                    <label className="focus-within:ring-2 focus-within:ring-biblio-accent flex items-center gap-2 px-3 py-2 bg-white/5 border border-white/10 rounded-lg cursor-pointer hover:bg-white/10 text-sm text-biblio-muted transition-colors">
                       <ImagePlus className="w-4 h-4" />
                       {editImageFile ? editImageFile.name : "Changer l'image…"}
                       <input
                         type="file"
                         accept="image/*"
-                        className="hidden"
+                        className="sr-only"
                         onChange={(e) => {
                           const file = e.target.files[0];
                           if (!file) return;
                           setEditImageFile(file);
                           setEditImagePreview(URL.createObjectURL(file));
                           setEditImagePreviewError(false);
-                          setEditForm({ ...editForm, couverture_url: "" });
+                          e.target.value = "";
                         }}
                       />
                     </label>
                     {!editImageFile && (
                       <input
+                        aria-label="URL de la couverture"
                         value={editForm.couverture_url}
-                        onChange={(e) =>
-                          setEditForm({
-                            ...editForm,
-                            couverture_url: e.target.value,
-                          })
-                        }
+                        onChange={(e) => {
+                          setEditImagePreviewError(false);
+                          setEditForm({ ...editForm, couverture_url: e.target.value });
+                        }}
                         placeholder="ou coller une URL…"
                         className={INPUT_CLASS + " text-xs"}
                       />
@@ -1977,7 +1928,7 @@ export default function Livres() {
                     className={INPUT_CLASS}
                   />
                 </Field>
-                <Field label="Catégorie">
+                <Field label="Catégorie *">
                   <select
                     value={editForm.categorie}
                     onChange={(e) => {
@@ -1997,6 +1948,7 @@ export default function Livres() {
                   </select>
                   {editForm.categorie === CREATE_CATEGORY && (
                     <input
+                      aria-label="Nom de la nouvelle catégorie"
                       value={editCustomCategory}
                       onChange={(e) => setEditCustomCategory(e.target.value)}
                       placeholder="Nom de la nouvelle catégorie"
@@ -2015,13 +1967,13 @@ export default function Livres() {
                     className={INPUT_CLASS}
                   />
                 </Field>
-                <Field label="Emplacement">
-                  <input
+                <Field label="Étagère *">
+                  <input required autoCapitalize="characters"
                     value={editForm.emplacement}
                     onChange={(e) =>
                       setEditForm({ ...editForm, emplacement: e.target.value })
                     }
-                    placeholder="ex: Étagère A3, Rayon 2…"
+                    placeholder="A1 à E5"
                     className={INPUT_CLASS}
                   />
                 </Field>
@@ -2035,17 +1987,6 @@ export default function Livres() {
                         ...editForm,
                         nb_exemplaires: e.target.value,
                       })
-                    }
-                    className={INPUT_CLASS}
-                  />
-                </Field>
-                <Field label="Nombre de pages">
-                  <input
-                    type="number"
-                    min="1"
-                    value={editForm.nb_pages}
-                    onChange={(e) =>
-                      setEditForm({ ...editForm, nb_pages: e.target.value })
                     }
                     className={INPUT_CLASS}
                   />
@@ -2106,7 +2047,8 @@ export default function Livres() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setEditLivre(null)}
+                  disabled={editLoading}
+                onClick={() => { setEditLivre(null); setEditImagePreview(null); setEditImageFile(null); }}
                   className="px-6 py-2.5 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg font-medium transition-colors"
                 >
                   Annuler
@@ -2126,6 +2068,7 @@ export default function Livres() {
                 Historique — {historique.livre.titre}
               </h2>
               <button
+                aria-label="Fermer l’historique"
                 onClick={() => setHistorique(null)}
                 className="text-biblio-muted hover:text-biblio-text"
               >
@@ -2169,7 +2112,7 @@ export default function Livres() {
       )}</AnimatePresence>
 
       {/* ── MODAL : Import CSV ── */}
-      <AnimatePresence>{showImportModal && (
+      <AnimatePresence>{canAdd && showImportModal && (
         <MotionOverlay className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm overflow-y-auto py-8 px-4">
           <div data-motion-panel className="bg-biblio-card rounded-2xl border border-white/10 w-full max-w-3xl shadow-2xl">
             <div className="flex items-center justify-between px-6 py-5 border-b border-white/10">
@@ -2177,17 +2120,15 @@ export default function Livres() {
                 <Upload className="w-5 h-5 text-biblio-accent" /> Import CSV
               </h2>
               <button
-                onClick={() => {
-                  setShowImportModal(false);
-                  setCsvRows([]);
-                  setImportSuccess(null);
-                }}
+                aria-label="Fermer l’import"
+                disabled={importLoading} onClick={closeImport}
                 className="text-biblio-muted hover:text-biblio-text"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
             <div className="p-6 space-y-5">
+              {error && <p role="alert" className="text-sm text-biblio-danger">{error}</p>}
               {importSuccess !== null ? (
                 <div className="flex flex-col items-center gap-3 py-6">
                   <CheckCircle2 className="w-12 h-12 text-biblio-success" />
@@ -2202,11 +2143,7 @@ export default function Livres() {
                     </p>
                   )}
                   <button
-                    onClick={() => {
-                      setShowImportModal(false);
-                      setCsvRows([]);
-                      setImportSuccess(null);
-                    }}
+                    disabled={importLoading} onClick={closeImport}
                     className="mt-2 px-6 py-2.5 bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg font-medium transition-colors"
                   >
                     Fermer
@@ -2216,13 +2153,12 @@ export default function Livres() {
                 <>
                   <div className="space-y-2">
                     <p className="text-sm text-biblio-muted">
-                      Le fichier CSV doit avoir les colonnes (insensible à la
-                      casse) :{" "}
+                      Titre, catégorie et emplacement (A1 à E5) sont obligatoires. Colonnes principales :{" "}
                       <span className="font-mono text-biblio-accent">
                         {CSV_COLUMNS.join(", ")}
                       </span>
                     </p>
-                    <label className="flex items-center gap-3 px-4 py-3 bg-white/5 border-2 border-dashed border-white/20 rounded-lg cursor-pointer hover:border-biblio-accent/50 hover:bg-biblio-accent/5 transition-colors w-full">
+                    <label className="focus-within:ring-2 focus-within:ring-biblio-accent flex items-center gap-3 px-4 py-3 bg-white/5 border-2 border-dashed border-white/20 rounded-lg cursor-pointer hover:border-biblio-accent/50 hover:bg-biblio-accent/5 transition-colors w-full">
                       <Upload className="w-5 h-5 text-biblio-muted shrink-0" />
                       <span className="text-sm text-biblio-muted">
                         {csvRows.length > 0
@@ -2231,8 +2167,9 @@ export default function Livres() {
                       </span>
                       <input
                         type="file"
+                        disabled={importLoading}
                         accept=".csv,text/csv"
-                        className="hidden"
+                        className="sr-only"
                         onChange={handleCsvFileChange}
                       />
                     </label>
@@ -2297,11 +2234,7 @@ export default function Livres() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setShowImportModal(false);
-                        setCsvRows([]);
-                        setImportSuccess(null);
-                      }}
+                      disabled={importLoading} onClick={closeImport}
                       className="px-6 py-2.5 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg font-medium transition-colors"
                     >
                       Annuler
@@ -2316,8 +2249,19 @@ export default function Livres() {
 
       {/* ── Confirm delete ── */}
       <AnimatePresence>
-        {confirmDelete && (
+        {canDelete && confirmBulk && selectedIds.size > 0 && (
           <ConfirmModal
+            key="bulk-delete"
+            title="Supprimer la sélection"
+            message={`Supprimer définitivement les ${selectedIds.size} fiche(s) sélectionnée(s) sur cette page, avec tous leurs exemplaires ?`}
+            danger
+            onConfirm={handleBulkDelete}
+            onCancel={() => setConfirmBulk(false)}
+          />
+        )}
+        {canDelete && confirmDelete && (
+          <ConfirmModal
+            key="single-delete"
             title="Supprimer le livre"
             message="Êtes-vous sûr de vouloir supprimer ce livre ? Cette action est irréversible."
             danger
@@ -2337,7 +2281,7 @@ export default function Livres() {
         )}
       </AnimatePresence>
 
-      {showCameraScanner && (
+      {canAdd && showCameraScanner && (
         <ISBNScanner
           mode="isbn"
           onScan={handleCameraScan}
@@ -2346,7 +2290,7 @@ export default function Livres() {
       )}
 
       <AnimatePresence>
-        {showUnresolvedBook && (
+        {canAdd && showUnresolvedBook && (
           <UnresolvedBookModal
             rawScan={unresolvedRawScan}
             onClose={() => setShowUnresolvedBook(false)}
@@ -2360,7 +2304,7 @@ export default function Livres() {
       </AnimatePresence>
 
       <AnimatePresence>
-        {showPendingBooks && (
+        {canAdd && showPendingBooks && (
           <PendingBooksModal
             onClose={() => {
               setShowPendingBooks(false);
@@ -2373,13 +2317,16 @@ export default function Livres() {
             }}
             onAdd={(book) => {
               setPendingToAdd(book);
+              setManualImageFile(null);
+              setManualImagePreview(null);
+              setManualCustomCategory("");
               setManualForm({
                 ...emptyManualForm,
                 titre: book.titre_suggere || "",
                 auteur: book.auteur_suggere || "",
                 isbn: book.isbn || "",
-                emplacement: book.emplacement || "",
-                description: book.ocr_text || "",
+                emplacement: formatShelfLocation(book.emplacement) || "",
+                // Les textes OCR des photos privées ne sont pas des descriptions publiques.
               });
               setShowPendingBooks(false);
               setError("");

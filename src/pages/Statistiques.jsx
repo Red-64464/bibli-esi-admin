@@ -1,7 +1,10 @@
+import { loanSeries, registrationHour } from "../lib/loanMetrics";
+import { libraryDay } from "../lib/circulation";
+import { readAllRows } from "../lib/readAllRows";
 import PropTypes from "prop-types";
 import { chartTooltipProps } from "../lib/catalogPropTypes";
-import { useAdminMotion } from "../contexts/MotionContext";
-import { useState, useEffect, useMemo } from "react";
+import { useAdminMotion } from "../contexts/useAdminMotion";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
 import { getPretStatut, formatDate } from "../lib/utils";
@@ -96,20 +99,6 @@ function ChartSummary({ children }) {
   );
 }
 
-/** Retourne N mois : { label: "Jan 25", key: "2025-01" } */
-function getLastNMonths(n) {
-  const months = [];
-  const now = new Date();
-  for (let i = n - 1; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    months.push({
-      label: d.toLocaleDateString("fr-FR", { month: "short", year: "2-digit" }),
-      key: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`,
-    });
-  }
-  return months;
-}
-
 export default function Statistiques() {
   const { reduceMotion } = useAdminMotion();
   const chartAnimation = { isAnimationActive: !reduceMotion, animationDuration: 450, animationBegin: 0 };
@@ -118,29 +107,22 @@ export default function Statistiques() {
   const [error, setError] = useState("");
   const [periodFilter, setPeriodFilter] = useState("1an");
 
+  const request = useRef(0);
   const fetchStats = async () => {
+    const revision = ++request.current;
     try {
       setLoading(true);
       setError("");
 
-      const [pretsRes, livresRes, etudiantsRes] = await Promise.all([
-        supabase
-          .from("bibli_prets")
-          .select(
-            "*, livres:bibli_livres(id, titre, categorie), etudiants:bibli_etudiants(id, nom, prenom)",
-          ),
-        supabase
-          .from("bibli_livres")
-          .select("id, titre, categorie, statut, created_at"),
-        supabase.from("bibli_etudiants").select("id", { count: "exact" }),
+      const [prets, livres, etudiantsRes] = await Promise.all([
+        readAllRows(() => supabase.from("bibli_prets").select(
+          "id,date_pret,date_retour,date_retour_prevue,created_at,statut,rendu,livres:bibli_livres(id,titre),etudiants:bibli_etudiants(id,nom,prenom)", { count: "exact" },
+        )),
+        readAllRows(() => supabase.from("bibli_livres").select("id,titre,categorie,created_at", { count: "exact" })),
+        supabase.from("bibli_etudiants").select("id", { count: "exact", head: true }),
       ]);
-
-      if (pretsRes.error) throw pretsRes.error;
-      if (livresRes.error) throw livresRes.error;
+      if (request.current !== revision) return;
       if (etudiantsRes.error) throw etudiantsRes.error;
-
-      const prets = pretsRes.data || [];
-      const livres = livresRes.data || [];
       const totalEtudiants = etudiantsRes.count || 0;
 
       // ─── KPIs ───────────────────────────────────────────────────────────────
@@ -150,15 +132,8 @@ export default function Statistiques() {
       const enRetard = prets.filter(
         (p) => getPretStatut(p) === "en_retard",
       ).length;
-      const thisMonth = new Date();
-      const livresAjoutees = livres.filter((l) => {
-        if (!l.created_at) return false;
-        const d = new Date(l.created_at);
-        return (
-          d.getMonth() === thisMonth.getMonth() &&
-          d.getFullYear() === thisMonth.getFullYear()
-        );
-      }).length;
+      const thisMonth = libraryDay().slice(0, 7);
+      const livresAjoutees = livres.filter(l => l.created_at && libraryDay(l.created_at).startsWith(thisMonth)).length;
 
       const tauxRotation =
         livres.length > 0
@@ -172,32 +147,11 @@ export default function Statistiques() {
         pretsRendus.length > 0
           ? Math.round(
               pretsRendus.reduce((sum, p) => {
-                const diff = new Date(p.date_retour) - new Date(p.date_pret);
+                const diff = Date.parse(libraryDay(p.date_retour)) - Date.parse(p.date_pret);
                 return sum + diff / (1000 * 60 * 60 * 24);
               }, 0) / pretsRendus.length,
             )
           : 0;
-
-      // ─── Prêts par mois (12 derniers mois) ───────────────────────────────────
-      const months = getLastNMonths(12);
-      const pretsByMonth = months.map(({ label, key }) => ({
-        name: label,
-        prêts: prets.filter((p) => {
-          const d = new Date(p.date_pret);
-          return (
-            `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}` ===
-            key
-          );
-        }).length,
-        retours: prets.filter((p) => {
-          if (!p.rendu || !p.date_retour) return false;
-          const d = new Date(p.date_retour);
-          return (
-            `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}` ===
-            key
-          );
-        }).length,
-      }));
 
       // ─── Top 10 livres empruntés ─────────────────────────────────────────────
       const pretsByBook = {};
@@ -232,7 +186,7 @@ export default function Statistiques() {
         .map((d) => ({ name: d.name, prêts: d.count }));
 
       // ─── Catégories ──────────────────────────────────────────────────────────
-      const catCount = {};
+      const catCount = Object.create(null);
       livres.forEach((l) => {
         const cat = l.categorie || "Sans catégorie";
         catCount[cat] = (catCount[cat] || 0) + 1;
@@ -253,7 +207,7 @@ export default function Statistiques() {
           tauxRotation,
           dureeMoyenne,
         },
-        pretsByMonth,
+        prets,
         topLivres,
         topEtudiants,
         categories,
@@ -262,7 +216,7 @@ export default function Statistiques() {
           const jourLabels = ["Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim"];
           const counts = new Array(7).fill(0);
           prets.forEach((p) => {
-            const day = new Date(p.date_pret).getDay();
+            const day = new Date(p.date_pret).getUTCDay();
             // JS: 0=Sun → 6=Sat. Convert to 0=Mon → 6=Sun
             counts[day === 0 ? 6 : day - 1]++;
           });
@@ -275,7 +229,8 @@ export default function Statistiques() {
             prêts: 0,
           }));
           prets.forEach((p) => {
-            const h = new Date(p.date_pret).getHours();
+            if (!p.created_at) return;
+            const h = registrationHour(p.created_at);
             heures[h].prêts++;
           });
           return heures.filter(
@@ -295,14 +250,14 @@ export default function Statistiques() {
               titre: l.titre,
               categorie: l.categorie || "—",
               ajout: l.created_at,
-            }))
-            .slice(0, 20);
+            }));
         })(),
       });
     } catch (err) {
+      if (request.current !== revision) return;
       setError("Impossible de charger les statistiques : " + err.message);
     } finally {
-      setLoading(false);
+      if (request.current === revision) setLoading(false);
     }
   };
 
@@ -311,15 +266,8 @@ export default function Statistiques() {
   }, []);
   useRealtimeTables(["bibli_livres", "bibli_etudiants", "bibli_prets"], () => fetchStats());
 
-  // ─── Filter pretsByMonth based on period ─────────────────────────────────────
-  // Must be before any early returns to respect Rules of Hooks
-  const filteredPretsByMonth = useMemo(() => {
-    const list = data?.pretsByMonth ?? [];
-    if (periodFilter === "tout") return list;
-    const periodMap = { "7j": 1, "1m": 1, "3m": 3, "6m": 6, "1an": 12 };
-    const n = periodMap[periodFilter] ?? 12;
-    return list.slice(-n);
-  }, [data, periodFilter]);
+  const filteredPretsByMonth = useMemo(() =>
+    loanSeries(data?.prets ?? [], periodFilter), [data, periodFilter]);
 
   if (loading) {
     return (
@@ -386,6 +334,7 @@ export default function Statistiques() {
         {["7j", "1m", "3m", "6m", "1an", "tout"].map((p) => (
           <button
             key={p}
+            aria-pressed={periodFilter === p}
             onClick={() => setPeriodFilter(p)}
             className={`px-3 py-1 rounded text-xs font-medium transition-colors ${
               periodFilter === p
@@ -452,7 +401,7 @@ export default function Statistiques() {
 
       {/* Prêts par mois */}
       <div className="bg-biblio-card rounded-xl border border-white/10 p-5">
-        <h2 className="text-base font-semibold mb-4">Prêts par mois</h2>
+        <h2 className="text-base font-semibold mb-4">{periodFilter === "7j" ? "Prêts par jour" : "Prêts par mois"}</h2>
         <ResponsiveContainer width="100%" height={220}>
           <BarChart data={filteredPretsByMonth} barSize={22}>
             <XAxis
@@ -765,7 +714,7 @@ export default function Statistiques() {
             <AlertTriangle className="w-4 h-4 text-biblio-warning" />
             Livres dormants (jamais empruntés)
             <span className="ml-auto text-xs text-biblio-muted font-normal">
-              {dormantBooks.length} livre{dormantBooks.length !== 1 ? "s" : ""}
+              {dormantBooks.length} livre{dormantBooks.length !== 1 ? "s" : ""}{dormantBooks.length > 20 && " · 20 affichés"}
             </span>
           </h2>
           <div className="overflow-x-auto">
@@ -778,7 +727,7 @@ export default function Statistiques() {
                 </tr>
               </thead>
               <tbody>
-                {dormantBooks.map((b) => (
+                {dormantBooks.slice(0, 20).map((b) => (
                   <tr
                     key={b.id}
                     className="border-b border-white/5 hover:bg-white/5"

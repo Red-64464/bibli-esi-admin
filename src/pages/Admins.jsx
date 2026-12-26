@@ -4,8 +4,8 @@ import { useState, useEffect } from "react";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
 import { logActivity } from "../lib/activityLog";
-import { useAuth } from "../contexts/AuthContext";
-import { ALL_PERMISSIONS } from "../contexts/PermissionsContext";
+import { useAuth } from "../contexts/useAuth";
+import { ALL_PERMISSIONS, usePermissions } from "../contexts/usePermissions";
 import { sendEmail, buildLoanConfirmationEmail, buildReminderEmail } from "../lib/email";
 import ConfirmModal from "../components/ConfirmModal";
 import {
@@ -114,6 +114,9 @@ function PasswordInput({ value, onChange, placeholder }) {
     <div className="relative">
       <input
         type={show ? "text" : "password"}
+        aria-label="Nouveau mot de passe"
+        minLength={12}
+        required
         value={value}
         onChange={onChange}
         placeholder={placeholder}
@@ -123,6 +126,7 @@ function PasswordInput({ value, onChange, placeholder }) {
       <button
         type="button"
         onClick={() => setShow((s) => !s)}
+        aria-label={show ? "Masquer le mot de passe" : "Afficher le mot de passe"}
         className="absolute right-3 top-1/2 -translate-y-1/2 text-biblio-muted hover:text-biblio-text transition-colors"
       >
         {show ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -196,6 +200,7 @@ function PermissionsGrid({ permissions, onChange }) {
 
 export default function Admins() {
   const { session } = useAuth();
+  const { librarianPermissions } = usePermissions();
   const [admins, setAdmins] = useState([]);
   const [search, setSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("all");
@@ -606,7 +611,7 @@ export default function Admins() {
 
       {/* Messages */}
       {error && (
-        <div className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
+        <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           {error}
         </div>
@@ -633,6 +638,7 @@ export default function Admins() {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-biblio-muted" />
             <input
               type="search"
+              aria-label="Rechercher un administrateur"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Rechercher par nom, identifiant ou e-mail…"
@@ -653,7 +659,7 @@ export default function Admins() {
         </div>
       )}
       {success && (
-        <div className="bg-biblio-success/10 text-biblio-success p-4 rounded-lg text-sm flex items-center gap-2">
+        <div role="status" className="bg-biblio-success/10 text-biblio-success p-4 rounded-lg text-sm flex items-center gap-2">
           <CheckCircle className="w-4 h-4 shrink-0" />
           {success}
         </div>
@@ -670,6 +676,7 @@ export default function Admins() {
             <button
               type="button"
               onClick={() => setShowAdd(false)}
+              aria-label="Fermer le formulaire de création"
               className="text-biblio-muted hover:text-biblio-text"
             >
               <X className="w-4 h-4" />
@@ -678,11 +685,12 @@ export default function Admins() {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="admin-create-username" className="text-xs font-medium text-biblio-muted block mb-1">
                 Nom d&apos;utilisateur *
               </label>
               <input
                 type="text"
+                id="admin-create-username"
                 value={addForm.username}
                 onChange={(e) =>
                   setAddForm({ ...addForm, username: e.target.value })
@@ -706,11 +714,12 @@ export default function Admins() {
               />
             </div>
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="admin-create-email" className="text-xs font-medium text-biblio-muted block mb-1">
                 E-mail *
               </label>
               <input
                 type="email"
+                id="admin-create-email"
                 value={addForm.email}
                 onChange={(e) => setAddForm({ ...addForm, email: e.target.value })}
                 placeholder="admin@exemple.com"
@@ -719,10 +728,11 @@ export default function Admins() {
               />
             </div>
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="admin-create-role" className="text-xs font-medium text-biblio-muted block mb-1">
                 Rôle
               </label>
               <select
+                id="admin-create-role"
                 value={addForm.role}
                 onChange={(e) =>
                   setAddForm({ ...addForm, role: e.target.value })
@@ -904,10 +914,10 @@ export default function Admins() {
                         setChangeProfileId(null);
                         setChangeNotificationsId(null);
                         if (opening) {
-                          const currentPermissions = {
-                            ...DEFAULT_PERMISSIONS,
-                            ...(admin.permissions || {}),
-                          };
+                          const rights = librarianPermissions(admin.permissions);
+                          const currentPermissions = Object.fromEntries(
+                            LIBRARIAN_PERM_KEYS.map(key => [key, rights[key]]),
+                          );
                           setOriginalPerms(currentPermissions);
                           setEditPerms({ ...currentPermissions });
                         }
@@ -1194,7 +1204,7 @@ export default function Admins() {
             </div>
           ))}
 
-          {admins.length === 0 && (
+          {admins.length === 0 && !error && (
             <div className="p-8 text-center text-biblio-muted text-sm">
               Aucun administrateur trouvé.
             </div>

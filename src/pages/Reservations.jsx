@@ -1,8 +1,12 @@
 import { AnimatePresence } from "motion/react";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import { usePermissions } from "../contexts/usePermissions";
+import { readAllRows } from "../lib/readAllRows";
+import { getSettings } from "../lib/settings";
+import { libraryDay, loanDates } from "../lib/circulation";
 import { supabase } from "../lib/supabase";
 import { formatDate } from "../lib/utils";
-import { useAuth } from "../contexts/AuthContext";
+import { useAuth } from "../contexts/useAuth";
 import { logActivity } from "../lib/activityLog";
 import { useRealtimeTables } from "../lib/realtime";
 import {
@@ -35,6 +39,9 @@ const STATUT_LABEL = {
 
 export default function Reservations() {
   const { session } = useAuth();
+  const { can } = usePermissions();
+  const lastRequest = useRef(0);
+  const [busy, setBusy] = useState(false);
   const [reservations, setReservations] = useState([]);
   const [livres, setLivres] = useState([]);
   const [etudiants, setEtudiants] = useState([]);
@@ -43,7 +50,7 @@ export default function Reservations() {
   const [showForm, setShowForm] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(null);
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = libraryDay();
   const [form, setForm] = useState({
     livre_id: "",
     etudiant_id: "",
@@ -58,43 +65,42 @@ export default function Reservations() {
   useRealtimeTables(["bibli_reservations", "bibli_prets", "bibli_livres", "bibli_etudiants"], () => fetchData());
 
   const fetchData = async () => {
+    const request = ++lastRequest.current;
     try {
-      setLoading(true);
-      const [resRes, livresRes, etudRes] = await Promise.all([
-        supabase
-          .from("bibli_reservations")
-          .select("*, livres:bibli_livres(titre, isbn), etudiants:bibli_etudiants(nom, prenom)")
-          .order("created_at", { ascending: false }),
-        supabase.from("bibli_livres").select("id, titre, isbn, disponible, statut"),
-        supabase.from("bibli_etudiants").select("id, nom, prenom, numero_etudiant"),
+      const [bookings, books, students] = await Promise.all([
+        readAllRows(() => supabase.from("bibli_reservations")
+          .select("*, livres:bibli_livres(titre, isbn, disponible), etudiants:bibli_etudiants(nom, prenom)", { count: "exact" })),
+        readAllRows(() => supabase.from("bibli_livres").select("id, titre, isbn, disponible", { count: "exact" })),
+        readAllRows(() => supabase.from("bibli_etudiants").select("id, nom, prenom, numero_etudiant", { count: "exact" })),
       ]);
-      if (resRes.error) throw resRes.error;
-      if (livresRes.error) throw livresRes.error;
-      if (etudRes.error) throw etudRes.error;
-      setReservations(resRes.data || []);
-      setLivres(livresRes.data || []);
-      setEtudiants(etudRes.data || []);
+      if (request !== lastRequest.current) return;
+      setReservations(bookings.sort((a, b) => b.created_at.localeCompare(a.created_at)));
+      setLivres(books.sort((a, b) => a.titre.localeCompare(b.titre, "fr")));
+      setEtudiants(students.sort((a, b) => a.nom.localeCompare(b.nom, "fr")));
+      setError((message) => message.startsWith("Erreur de chargement") ? "" : message);
     } catch (err) {
-      setError("Erreur de chargement : " + err.message);
+      if (request === lastRequest.current) setError("Erreur de chargement : " + err.message);
     } finally {
-      setLoading(false);
+      if (request === lastRequest.current) setLoading(false);
     }
   };
 
   const handleCreate = async (e) => {
     e.preventDefault();
-    if (!form.livre_id || !form.etudiant_id) return;
+    if (!can("reservations") || busy || !form.livre_id || !form.etudiant_id) return;
+    setBusy(true);
+    setError("");
     try {
       const { error: err } = await supabase.from("bibli_reservations").insert([
         {
           livre_id: form.livre_id,
           etudiant_id: form.etudiant_id,
-          date_reservation: today,
+          date_reservation: libraryDay(),
           date_souhaitee: form.date_souhaitee || null,
           notes: form.notes,
           statut: "en_attente",
         },
-      ]);
+      ]).select("id").single();
       if (err) throw err;
 
       const livreNom =
@@ -111,20 +117,24 @@ export default function Reservations() {
       setError("");
       await fetchData();
     } catch (err) {
-      setError("Erreur lors de la réservation : " + err.message);
+      setError(err.code === "23505" ? "Cet étudiant a déjà une réservation active pour ce livre." : "Erreur lors de la réservation : " + err.message);
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleConvertToPret = async (res) => {
+    if (busy || !can("reservations") || !can("prets_creer")) return;
+    setBusy(true);
+    setError("");
     try {
-      const defaultRetour = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000)
-        .toISOString()
-        .slice(0, 10);
-      const { error: convertError } = await supabase.rpc("bibli_convert_reservation", {
+      const { date_retour_prevue } = loanDates(await getSettings());
+      const { data: loanId, error: convertError } = await supabase.rpc("bibli_convert_reservation", {
         reservation_id: res.id,
-        expected_return: defaultRetour,
+        expected_return: date_retour_prevue,
       });
       if (convertError) throw convertError;
+      if (!loanId) throw new Error("La création du prêt n’a pas été confirmée.");
 
       await logActivity({
         action_type: "reservation_convertie",
@@ -135,20 +145,30 @@ export default function Reservations() {
       await fetchData();
     } catch (err) {
       setError("Erreur lors de la conversion : " + err.message);
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleCancel = async (id) => {
+    if (busy || !can("reservations")) return;
+    setBusy(true);
+    setError("");
     try {
-      const { error: err } = await supabase
+      const { data: cancelled, error: err } = await supabase
         .from("bibli_reservations")
         .update({ statut: "annulée" })
-        .eq("id", id);
+        .eq("id", id)
+        .in("statut", ["en_attente", "confirmee"])
+        .select("id")
+        .maybeSingle();
       if (err) throw err;
+      if (!cancelled) throw new Error("Cette réservation a déjà été traitée ou n’est plus accessible.");
       await fetchData();
     } catch (err) {
       setError("Erreur : " + err.message);
     } finally {
+      setBusy(false);
       setConfirmDelete(null);
     }
   };
@@ -176,6 +196,7 @@ export default function Reservations() {
           </p>
         </div>
         <button
+          disabled={!can("reservations") || busy}
           onClick={() => setShowForm(!showForm)}
           className="px-5 py-2.5 bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg font-medium transition-colors flex items-center gap-2"
         >
@@ -184,7 +205,7 @@ export default function Reservations() {
       </div>
 
       {/* Formulaire */}
-      {showForm && (
+      {showForm && can("reservations") && (
         <form
           data-motion-reveal
           onSubmit={handleCreate}
@@ -193,10 +214,11 @@ export default function Reservations() {
           <h2 className="text-lg font-semibold">Nouvelle réservation</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="booking-book" className="text-xs font-medium text-biblio-muted block mb-1">
                 Livre *
               </label>
               <select
+                id="booking-book"
                 value={form.livre_id}
                 onChange={(e) => setForm({ ...form, livre_id: e.target.value })}
                 required
@@ -206,16 +228,17 @@ export default function Reservations() {
                 <option value="">-- Choisir un livre --</option>
                 {livres.map((l) => (
                   <option key={l.id} value={l.id}>
-                    {l.titre} {!l.disponible ? "(non disponible)" : ""}
+                    {l.titre} {l.isbn ? `(${l.isbn})` : ""} {!l.disponible ? "(non disponible)" : ""}
                   </option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="booking-student" className="text-xs font-medium text-biblio-muted block mb-1">
                 Étudiant *
               </label>
               <select
+                id="booking-student"
                 value={form.etudiant_id}
                 onChange={(e) =>
                   setForm({ ...form, etudiant_id: e.target.value })
@@ -227,16 +250,17 @@ export default function Reservations() {
                 <option value="">-- Choisir un étudiant --</option>
                 {etudiants.map((e) => (
                   <option key={e.id} value={e.id}>
-                    {e.prenom} {e.nom} ({e.numero_etudiant || "sans numéro"})
+                    {e.prenom} {e.nom}{e.nom !== e.numero_etudiant ? ` (${e.numero_etudiant || "sans numéro"})` : ""}
                   </option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="booking-date" className="text-xs font-medium text-biblio-muted block mb-1">
                 Date souhaitée
               </label>
               <input
+                id="booking-date"
                 type="date"
                 value={form.date_souhaitee}
                 onChange={(e) =>
@@ -247,10 +271,11 @@ export default function Reservations() {
               />
             </div>
             <div className="sm:col-span-2">
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="booking-notes" className="text-xs font-medium text-biblio-muted block mb-1">
                 Notes
               </label>
               <textarea
+                id="booking-notes"
                 rows={2}
                 value={form.notes}
                 onChange={(e) => setForm({ ...form, notes: e.target.value })}
@@ -262,9 +287,10 @@ export default function Reservations() {
           <div className="flex gap-3">
             <button
               type="submit"
+              disabled={busy}
               className="px-5 py-2.5 bg-biblio-success hover:bg-biblio-success/80 text-white rounded-lg font-medium transition-colors"
             >
-              Créer la réservation
+              {busy ? "Enregistrement…" : "Créer la réservation"}
             </button>
             <button
               type="button"
@@ -334,14 +360,16 @@ export default function Reservations() {
                         {STATUT_LABEL[r.statut] || r.statut}
                       </span>
                       <button
+                        disabled={busy || !can("reservations") || !can("prets_creer") || r.livres?.disponible === false}
                         onClick={() => handleConvertToPret(r)}
-                        className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg transition-colors"
-                        title="Convertir en prêt"
+                        className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium disabled:opacity-50 bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg transition-colors"
+                        title={r.livres?.disponible === false ? "Aucun exemplaire disponible" : "Convertir en prêt"}
                       >
                         <ArrowLeftRight className="w-3.5 h-3.5" />
                         Prêt
                       </button>
                       <button
+                        disabled={busy || !can("reservations")}
                         onClick={() => setConfirmDelete(r.id)}
                         className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-danger hover:bg-biblio-danger/10 transition-colors"
                         title="Annuler"
@@ -400,7 +428,7 @@ export default function Reservations() {
             message="Êtes-vous sûr de vouloir annuler cette réservation ?"
             danger
             onConfirm={() => handleCancel(confirmDelete)}
-            onCancel={() => setConfirmDelete(null)}
+            onCancel={() => !busy && setConfirmDelete(null)}
           />
         )}
       </AnimatePresence>

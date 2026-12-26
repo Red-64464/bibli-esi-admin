@@ -28,9 +28,10 @@ export default function ConfirmModal({
       />
 
       {/* Modale */}
-      <div data-motion-panel className="relative bg-biblio-card border border-white/10 rounded-2xl shadow-xl p-6 w-full max-w-md space-y-4">
+      <div role="alertdialog" aria-modal="true" aria-label={title} data-motion-panel className="relative bg-biblio-card border border-white/10 rounded-2xl shadow-xl p-6 w-full max-w-md space-y-4">
         {/* Close */}
         <button
+          type="button" aria-label="Fermer la confirmation"
           onClick={onCancel}
           className="absolute top-4 right-4 text-biblio-muted hover:text-biblio-text transition-colors"
         >
@@ -54,13 +55,13 @@ export default function ConfirmModal({
 
         {/* Boutons */}
         <div className="flex gap-3 justify-end pt-2">
-          <button
+          <button type="button"
             onClick={onCancel}
             className="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-biblio-text text-sm font-medium transition-colors"
           >
             Annuler
           </button>
-          <button
+          <button type="button"
             onClick={onConfirm}
             className={`px-4 py-2 rounded-lg text-white text-sm font-medium transition-colors ${
               danger

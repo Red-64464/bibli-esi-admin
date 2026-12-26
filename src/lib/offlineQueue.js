@@ -1,6 +1,8 @@
 import Dexie from "dexie";
 import { supabase } from "./supabase";
 
+import { replayTarget, matchesReplay, cleanPayload, transientWriteFailure } from "./offlineReplay.js";
+
 const db = new Dexie("bibliesi-admin-offline");
 
 db.version(1).stores({
@@ -13,10 +15,19 @@ function emitQueueChange() {
   window.dispatchEvent(new CustomEvent(OFFLINE_QUEUE_EVENT));
 }
 
+async function userId() {
+  const { data } = await supabase.auth.getSession();
+  return data?.session?.user?.id;
+}
+
 export async function enqueueOfflineAction(action) {
+  const ownerId = await userId();
+  if (!ownerId) throw new Error("Session expirée. Reconnectez-vous pour enregistrer cette action.");
   const now = new Date().toISOString();
   const id = await db.actions.add({
     ...action,
+    ownerId,
+    payload: cleanPayload(action),
     status: "pending",
     attempts: 0,
     lastError: "",
@@ -28,11 +39,14 @@ export async function enqueueOfflineAction(action) {
 }
 
 export async function getPendingOfflineActions() {
-  return db.actions.where("status").equals("pending").sortBy("createdAt");
+  const owner = await userId();
+  if (!owner) return [];
+  return db.actions.where("status").equals("pending")
+    .filter(row => !row.ownerId || row.ownerId === owner).sortBy("createdAt");
 }
 
 export async function getPendingOfflineCount() {
-  return db.actions.where("status").equals("pending").count();
+  return (await getPendingOfflineActions()).length;
 }
 
 export async function deleteOfflineAction(id) {
@@ -57,10 +71,20 @@ async function publicUrl(bucketName, path) {
 }
 
 async function replayAction(action) {
+  const target = replayTarget(action.type);
+  if (target) {
+    const { data, error } = await supabase.from(target.table)
+      .select(["id", ...target.fields].join(",")).eq("id", action.payload.id).maybeSingle();
+    if (error) throw error;
+    if (data) {
+      if (!matchesReplay(action, data)) throw new Error("Cette fiche a changé depuis la sauvegarde locale.");
+      return;
+    }
+  }
   if (action.type === "book:create") {
     let couvertureUrl = action.payload.couverture_url || null;
     if (action.files?.cover?.blob && action.files?.cover?.path) {
-      await uploadBlob("bibli-covers", action.files.cover.path, action.files.cover.blob);
+      await uploadBlob("bibli-covers", action.files.cover.path, action.files.cover.blob, { allowExisting: true });
       couvertureUrl = await publicUrl("bibli-covers", action.files.cover.path);
     }
     const { error } = await supabase.from("bibli_livres").insert([{
@@ -95,7 +119,7 @@ async function replayAction(action) {
 
   if (action.type === "student:create") {
     if (action.files?.card?.blob && action.files?.card?.path) {
-      await uploadBlob("bibli-student-cards", action.files.card.path, action.files.card.blob);
+      await uploadBlob("bibli-student-cards", action.files.card.path, action.files.card.blob, { allowExisting: true });
     }
     const { error } = await supabase.from("bibli_etudiants").insert([action.payload]);
     if (error) throw error;
@@ -111,7 +135,7 @@ async function replayAction(action) {
   throw new Error(`Type d'action inconnu : ${action.type}`);
 }
 
-export async function processOfflineQueue() {
+async function flushQueue() {
   if (!navigator.onLine) return { synced: 0, failed: 0 };
   const actions = await getPendingOfflineActions();
   let synced = 0;
@@ -119,6 +143,12 @@ export async function processOfflineQueue() {
 
   for (const action of actions) {
     try {
+      // Conserver l'identifiant sur disque avant tout appel, même pour les
+      // anciennes sauvegardes. Une réponse perdue ne créera pas une deuxième ligne.
+      const ownerId = await userId();
+      if (!ownerId || (action.ownerId && action.ownerId !== ownerId)) break;
+      action.payload = cleanPayload(action);
+      await db.actions.update(action.id, { payload: action.payload, ownerId });
       await replayAction(action);
       await db.actions.delete(action.id);
       synced += 1;
@@ -136,8 +166,17 @@ export async function processOfflineQueue() {
   return { synced, failed };
 }
 
+let currentSync;
+export function processOfflineQueue() {
+  if (!currentSync) {
+    const task = navigator.locks
+      ? navigator.locks.request("bibliesi-offline-sync", flushQueue)
+      : flushQueue();
+    currentSync = task.finally(() => { currentSync = null; });
+  }
+  return currentSync;
+}
+
 export function shouldQueueWriteError(error) {
-  if (!navigator.onLine) return true;
-  const message = String(error?.message || error || "");
-  return /failed to fetch|network|load failed|timeout|502|503|504|supabase|fetch/i.test(message);
+  return transientWriteFailure(error, navigator.onLine);
 }

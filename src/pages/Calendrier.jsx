@@ -1,7 +1,9 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
-import { formatDate } from "../lib/utils";
+import { readAllRows } from "../lib/readAllRows";
+import { libraryDay, shiftDay, loanEndDay, loansByDay } from "../lib/circulation";
+import { formatDate, getPretStatut } from "../lib/utils";
 import { Calendar, Loader2, AlertCircle, ChevronLeft, ChevronRight, Download, ExternalLink, BookOpen, User, Clock } from "lucide-react";
 
 const MONTH_NAMES = [
@@ -38,47 +40,17 @@ function getFirstDayOfMonth(year, month) {
 }
 
 function addDays(dateStr, days) {
-  const date = new Date(`${dateOnly(dateStr)}T00:00:00`);
-  date.setDate(date.getDate() + days);
-  return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
-    .map((part) => String(part).padStart(2, "0"))
-    .join("");
-}
-
-function toDateKey(date) {
-  return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
-    .map((part) => String(part).padStart(2, "0"))
-    .join("-");
+  return shiftDay(dateStr, days).replaceAll("-", "");
 }
 
 function dateKey(year, month, day) {
-  return toDateKey(new Date(year, month, day));
-}
-
-function dateOnly(value) {
-  return value ? String(value).slice(0, 10) : "";
-}
-
-function getEventColor(prets, pret) {
-  const index = prets.findIndex((item) => item.id === pret.id);
-  return EVENT_COLORS[(index < 0 ? 0 : index) % EVENT_COLORS.length];
-}
-
-function getLoanEndDate(pret) {
-  return dateOnly(pret.date_retour || pret.date_retour_prevue || pret.date_pret);
-}
-
-function isBetweenDays(day, start, end) {
-  const current = new Date(`${day}T00:00:00`).getTime();
-  const startTime = new Date(`${start}T00:00:00`).getTime();
-  const endTime = new Date(`${end}T00:00:00`).getTime();
-  return current >= startTime && current <= endTime;
+  return [year, month + 1, day].map(part => String(part).padStart(2, "0")).join("-");
 }
 
 function escapeIcsText(value = "") {
   return String(value)
     .replace(/\\/g, "\\\\")
-    .replace(/\n/g, "\\n")
+    .replace(/\r\n?|\n/g, "\\n")
     .replace(/,/g, "\\,")
     .replace(/;/g, "\\;");
 }
@@ -161,7 +133,8 @@ function downloadIcs(content, filename) {
 }
 
 export default function Calendrier() {
-  const today = new Date();
+  const today = new Date(libraryDay() + "T12:00:00");
+  const lastRequest = useRef(0);
   const [year, setYear] = useState(today.getFullYear());
   const [month, setMonth] = useState(today.getMonth());
   const [prets, setPrets] = useState([]);
@@ -172,24 +145,29 @@ export default function Calendrier() {
   const [exporting, setExporting] = useState(false);
 
   const fetchPrets = useCallback(async () => {
+    const request = ++lastRequest.current;
     try {
+      setError("");
       setLoading(true);
       const start = dateKey(year, month, 1);
       const end = dateKey(year, month, getDaysInMonth(year, month));
 
-      const { data, error: err } = await supabase
-        .from("bibli_prets")
-        .select("id, date_retour_prevue, date_retour, date_pret, date_rappel, rendu, statut, notes, livres:bibli_livres(titre, isbn), etudiants:bibli_etudiants(nom, prenom, email, numero_etudiant)")
+      // date_retour est horodatée en UTC. Lire aussi la veille, pour les
+      // retours entre minuit et 2 h le premier jour du mois à Bruxelles.
+      const rows = await readAllRows(() => supabase.from("bibli_prets")
+        .select("id, date_retour_prevue, date_retour, date_pret, date_rappel, rendu, statut, notes, livres:bibli_livres(titre, isbn), etudiants:bibli_etudiants(nom, prenom, numero_etudiant)", { count: "exact" })
         .lte("date_pret", end)
-        .or(`date_retour_prevue.gte.${start},date_retour.gte.${start},and(date_retour_prevue.is.null,date_retour.is.null)`)
-        .order("date_pret", { ascending: true });
-
-      if (err) throw err;
-      setPrets(data || []);
+        .or(`date_retour_prevue.gte.${start},date_retour.gte.${shiftDay(start, -1)},and(date_retour_prevue.is.null,date_retour.is.null,date_pret.gte.${shiftDay(start, -30)})`));
+      if (request === lastRequest.current) {
+        setPrets(rows.sort((a, b) => a.date_pret.localeCompare(b.date_pret)));
+      }
     } catch (err) {
-      setError("Erreur : " + err.message);
+      if (request === lastRequest.current) {
+        setPrets([]);
+        setError("Erreur : " + err.message);
+      }
     } finally {
-      setLoading(false);
+      if (request === lastRequest.current) setLoading(false);
     }
   }, [year, month]);
 
@@ -209,21 +187,12 @@ export default function Calendrier() {
     setSelectedDay(null);
   };
 
-  // Grouper les prêts par jour couvert par la période du prêt
-  const pretsByDay = {};
-  prets.forEach((p) => {
-    if (!p.date_pret) return;
-    const start = dateOnly(p.date_pret);
-    const end = getLoanEndDate(p);
-    for (let day = 1; day <= getDaysInMonth(year, month); day += 1) {
-      const key = dateKey(year, month, day);
-      if (!isBetweenDays(key, start, end)) continue;
-      if (!pretsByDay[day]) pretsByDay[day] = [];
-      pretsByDay[day].push(p);
-    }
-  });
-
   const daysInMonth = getDaysInMonth(year, month);
+  const pretsByDay = useMemo(() => loansByDay(prets,
+    dateKey(year, month, 1), dateKey(year, month, daysInMonth)),
+  [prets, year, month, daysInMonth]);
+  const colors = useMemo(() => new Map(prets.map((p, index) =>
+    [p.id, EVENT_COLORS[index % EVENT_COLORS.length]])), [prets]);
   const firstDay = getFirstDayOfMonth(year, month);
 
   const selectedPrets = selectedDay ? (pretsByDay[selectedDay] || []) : [];
@@ -233,22 +202,17 @@ export default function Calendrier() {
       setExporting(true);
       setError("");
 
-      const { data, error: err } = await supabase
-        .from("bibli_prets")
-        .select("id, date_retour_prevue, date_pret, rendu, livres:bibli_livres(titre), etudiants:bibli_etudiants(nom, prenom)")
+      const activePrets = await readAllRows(() => supabase.from("bibli_prets")
+        .select("id, date_retour_prevue, date_pret, livres:bibli_livres(titre), etudiants:bibli_etudiants(nom, prenom)", { count: "exact" })
         .eq("rendu", false)
-        .not("date_retour_prevue", "is", null)
-        .order("date_retour_prevue", { ascending: true });
-
-      if (err) throw err;
-      const activePrets = data || [];
+        .not("date_retour_prevue", "is", null));
       if (activePrets.length === 0) {
         setError("Aucun retour actif à exporter pour le moment.");
         return;
       }
 
       const ics = buildCalendarFile(activePrets, Number(reminderDays));
-      downloadIcs(ics, `bibliesi-retours-${new Date().toISOString().slice(0, 10)}.ics`);
+      downloadIcs(ics, `bibliesi-retours-${libraryDay()}.ics`);
       window.open("https://calendar.google.com/calendar/u/0/r/settings/export", "_blank", "noopener,noreferrer");
     } catch (err) {
       setError("Export impossible : " + err.message);
@@ -382,6 +346,7 @@ export default function Calendrier() {
                   <button
                     key={day}
                     aria-pressed={isSelected}
+                    aria-label={`${day} ${MONTH_NAMES[month]} ${year}, ${dayPrets.length} prêt(s)`}
                     onClick={() =>
                       setSelectedDay(selectedDay === day ? null : day)
                     }
@@ -398,24 +363,25 @@ export default function Calendrier() {
                     </span>
                     {dayPrets.length > 0 && (
                       <div className="mt-1 space-y-1 overflow-hidden">
+                        <span className="block text-center text-xs font-semibold text-biblio-accent sm:hidden">{dayPrets.length}</span>
                         {dayPrets.slice(0, 2).map((pret) => {
                           const key = dateKey(year, month, day);
-                          const isStart = dateOnly(pret.date_pret) === key;
-                          const isEnd = getLoanEndDate(pret) === key;
-                          const color = getEventColor(prets, pret);
+                          const isStart = pret.date_pret === key;
+                          const isEnd = loanEndDay(pret) === key;
+                          const color = colors.get(pret.id);
                           return (
                             <span
                               key={pret.id}
                               title={`${isStart ? "Début" : isEnd ? "Retour" : "Prêt"} : ${(pret.livres ?? pret.bibli_livres)?.titre || "Livre"}`}
-                              className="block truncate rounded border-l-2 px-1.5 py-0.5 text-[10px] font-medium"
+                              className="block truncate rounded border-l-2 px-1.5 py-0.5 text-[10px] font-medium max-sm:h-1"
                               style={{ backgroundColor: color.bg, borderLeftColor: color.border, color: color.text }}
                             >
-                              {isStart ? "Début" : isEnd ? "Retour" : "Prêt"} · {(pret.livres ?? pret.bibli_livres)?.titre || "Livre"}
+                              <span className="hidden sm:inline">{isStart ? "Début" : isEnd ? "Retour" : "Prêt"} · {(pret.livres ?? pret.bibli_livres)?.titre || "Livre"}</span>
                             </span>
                           );
                         })}
                         {dayPrets.length > 2 && (
-                          <span className="block text-center text-[10px] font-semibold text-biblio-muted">
+                          <span className="hidden text-center text-[10px] font-semibold text-biblio-muted sm:block">
                             +{dayPrets.length - 2}
                           </span>
                         )}
@@ -450,7 +416,7 @@ export default function Calendrier() {
                 <div
                   key={p.id}
                   className="border-l-4 px-6 py-4 space-y-3"
-                  style={{ borderLeftColor: getEventColor(prets, p).border, backgroundColor: `${getEventColor(prets, p).bg}55` }}
+                  style={{ borderLeftColor: colors.get(p.id).border, backgroundColor: `${colors.get(p.id).bg}55` }}
                 >
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                     <div className="min-w-0">
@@ -465,7 +431,7 @@ export default function Calendrier() {
                       )}
                     </div>
                     <span className="w-fit rounded-full bg-biblio-accent/15 px-2.5 py-1 text-xs font-medium text-biblio-accent">
-                      {p.rendu ? "Rendu" : "En cours"}
+                      {p.rendu ? "Rendu" : getPretStatut(p) === "en_retard" ? "En retard" : "En cours"}
                     </span>
                   </div>
                   <div className="grid grid-cols-1 gap-2 text-xs text-biblio-muted sm:grid-cols-2">

@@ -28,9 +28,9 @@ export default function EtudiantCard({
       <div className="flex items-start justify-between">
         <div className="flex items-start gap-3 min-w-0">
           {/* Avatar */}
-          {etudiant.photo ? (
+          {etudiant.photo_url ? (
             <img
-              src={etudiant.photo}
+              src={etudiant.photo_url}
               alt={`${etudiant.prenom} ${etudiant.nom}`}
               className="w-10 h-10 rounded-full object-cover border border-white/10 shrink-0"
             />
@@ -71,13 +71,13 @@ export default function EtudiantCard({
               <Pencil className="w-4 h-4" />
             </button>
           )}
-          <button
+          {onDelete && <button
             onClick={() => onDelete(etudiant.id)}
             className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-danger hover:bg-biblio-danger/10 transition-colors"
             title="Supprimer"
           >
             <Trash2 className="w-4 h-4" />
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -150,7 +150,7 @@ if (import.meta.env.DEV) {
     etudiant: studentType.isRequired,
     livresEmpruntes: PropTypes.arrayOf(PropTypes.string),
     hasRetard: PropTypes.bool,
-    onDelete: PropTypes.func.isRequired,
+    onDelete: PropTypes.func,
     onEdit: PropTypes.func,
     onNouveauPret: PropTypes.func,
   };

@@ -1,6 +1,8 @@
 import PropTypes from "prop-types";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
+import { readAllRows } from "../lib/readAllRows";
+import { usePermissions } from "../contexts/usePermissions";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
 import { getPretStatut, formatDate } from "../lib/utils";
@@ -46,38 +48,35 @@ function StatusBadge({ statut }) {
 export default function EtudiantDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const { can } = usePermissions();
   const [etudiant, setEtudiant] = useState(null);
   const [prets, setPrets] = useState([]);
   const [amendes, setAmendes] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
+  const [fineError, setFineError] = useState("");
+  const [savingFine, setSavingFine] = useState(false);
   const lastRequest = useRef(null);
   const fetchData = useCallback(async () => {
     const request = Symbol();
     lastRequest.current = request;
     try {
       setLoading(true);
-      const [etudRes, pretsRes] = await Promise.all([
+      setError("");
+      const [etudRes, loans, fines] = await Promise.all([
         supabase.from("bibli_etudiants").select("*").eq("id", id).single(),
-        supabase
-          .from("bibli_prets")
-          .select("*, livres:bibli_livres(titre, isbn, auteur)")
-          .eq("etudiant_id", id)
-          .order("date_pret", { ascending: false }),
+        readAllRows(() => supabase.from("bibli_prets")
+          .select("*, livres:bibli_livres(titre, isbn, auteur)", { count: "exact" })
+          .eq("etudiant_id", id)),
+        getAmendesEtudiant(id).catch(() => null),
       ]);
       if (request !== lastRequest.current) return;
       if (etudRes.error) throw etudRes.error;
-      if (pretsRes.error) throw pretsRes.error;
       setEtudiant(etudRes.data);
-      setPrets(pretsRes.data || []);
-      // Charger amendes (silencieux si table n'existe pas encore)
-      try {
-        const am = await getAmendesEtudiant(id);
-        if (request === lastRequest.current) setAmendes(am);
-      } catch {
-        // table amendes peut ne pas encore exister
-      }
+      setPrets(loans.sort((a, b) => b.date_pret.localeCompare(a.date_pret)));
+      setAmendes(fines || []);
+      setFineError(fines ? "" : "Chargement des amendes impossible. Actualisez la fiche.");
     } catch (err) {
       if (request === lastRequest.current) setError("Impossible de charger le profil : " + err.message);
     } finally {
@@ -91,29 +90,17 @@ export default function EtudiantDetail() {
   }, [fetchData]);
   useRealtimeTables(["bibli_etudiants", "bibli_prets", "bibli_amendes", "bibli_livres"], fetchData);
 
-  const handlePayerAmende = async (amendeId) => {
+  const handleFine = async (amendeId, action) => {
+    if (savingFine || !can("etudiants_modifier")) return;
+    setSavingFine(true);
+    setFineError("");
     try {
-      await payerAmende(amendeId);
-      setAmendes((prev) =>
-        prev.map((a) =>
-          a.id === amendeId
-            ? { ...a, statut: "payee", date_paiement: new Date().toISOString() }
-            : a,
-        ),
-      );
-    } catch {
-      // silently fail
-    }
-  };
-
-  const handleAnnulerAmende = async (amendeId) => {
-    try {
-      await annulerAmende(amendeId);
-      setAmendes((prev) =>
-        prev.map((a) => (a.id === amendeId ? { ...a, statut: "annulee" } : a)),
-      );
-    } catch {
-      // silently fail
+      const updated = await action(amendeId);
+      setAmendes(prev => prev.map(a => a.id === amendeId ? { ...a, ...updated } : a));
+    } catch (err) {
+      setFineError("Modification de l’amende impossible. " + err.message);
+    } finally {
+      setSavingFine(false);
     }
   };
 
@@ -157,6 +144,7 @@ export default function EtudiantDetail() {
       {/* En-tête */}
       <div className="flex items-center gap-4">
         <button
+          aria-label="Retour"
           onClick={() => navigate(-1)}
           className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-biblio-muted hover:text-biblio-text transition-colors"
         >
@@ -177,9 +165,9 @@ export default function EtudiantDetail() {
           <div className="bg-biblio-card rounded-xl border border-white/10 p-6 space-y-4">
             {/* Avatar */}
             <div className="flex flex-col items-center gap-3">
-              {etudiant.photo ? (
+              {etudiant.photo_url ? (
                 <img
-                  src={etudiant.photo}
+                  src={etudiant.photo_url}
                   alt={`${etudiant.prenom} ${etudiant.nom}`}
                   className="w-20 h-20 rounded-full object-cover border-2 border-biblio-accent"
                 />
@@ -225,7 +213,7 @@ export default function EtudiantDetail() {
               {etudiant.created_at && (
                 <div className="flex items-center gap-2 text-biblio-muted">
                   <Clock className="w-4 h-4 shrink-0" />
-                  <span>Inscrit le {formatDate(etudiant.created_at)}</span>
+                  <span>Inscrit le {formatDate(etudiant.date_inscription || etudiant.created_at)}</span>
                 </div>
               )}
             </div>
@@ -357,6 +345,7 @@ export default function EtudiantDetail() {
           </div>
 
           {/* Amendes */}
+          {fineError && <p role="alert" className="text-sm text-biblio-danger">{fineError}</p>}
           {amendes.length > 0 && (
             <div className="bg-biblio-card rounded-xl border border-white/10 overflow-hidden">
               <div className="px-6 py-4 border-b border-white/10 flex items-center gap-2">
@@ -397,13 +386,16 @@ export default function EtudiantDetail() {
                       {a.statut === "impayee" ? (
                         <>
                           <button
-                            onClick={() => handlePayerAmende(a.id)}
+                            disabled={savingFine || !can("etudiants_modifier")}
+                            onClick={() => handleFine(a.id, payerAmende)}
                             className="text-xs px-2 py-1 rounded bg-biblio-success/20 text-biblio-success hover:bg-biblio-success/30 transition-colors"
                           >
                             Payer
                           </button>
                           <button
-                            onClick={() => handleAnnulerAmende(a.id)}
+                            disabled={savingFine || !can("etudiants_modifier")}
+                            aria-label="Annuler l’amende"
+                            onClick={() => handleFine(a.id, annulerAmende)}
                             className="text-xs px-2 py-1 rounded bg-white/5 text-biblio-muted hover:bg-white/10 transition-colors"
                           >
                             <XCircle className="w-3 h-3" />

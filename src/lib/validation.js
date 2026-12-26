@@ -1,33 +1,60 @@
 import { z } from "zod";
+import { shelfCode } from "./shelfLocation.js";
 
 const optionalTrimmed = z.preprocess(
   (value) => (typeof value === "string" && value.trim() === "" ? null : value),
   z.string().trim().nullable().optional(),
 );
 
+// Même contrôle pour la caméra, la saisie manuelle, les photos et le CSV.
+// Les codes à 10 chiffres et leur équivalent à 13 chiffres désignent la même édition.
+export function normalizeISBN(value) {
+  const code = String(value ?? "").replace(/[-\s]/g, "").toUpperCase();
+  const isShort = /^\d{9}[\dX]$/.test(code);
+  if (isShort) {
+    const sum = [...code].reduce((n, c, i) => n + (c === "X" ? 10 : Number(c)) * (10 - i), 0);
+    if (sum % 11 !== 0 || code === "0000000000") return null;
+  } else if (!/^97[89]\d{10}$/.test(code)) return null;
+  const base = isShort ? "978" + code.slice(0, 9) : code.slice(0, 12);
+  const sum = [...base].reduce((n, c, i) => n + Number(c) * (i % 2 ? 3 : 1), 0);
+  const canonical = base + (10 - sum % 10) % 10;
+  return isShort || code === canonical ? canonical : null;
+}
+
+export function isbnVariants(value) {
+  const isbn = normalizeISBN(value);
+  if (!isbn) return [];
+  if (!isbn.startsWith("978")) return [isbn];
+  const digits = isbn.slice(3, 12);
+  const sum = [...digits].reduce((n, c, i) => n + Number(c) * (10 - i), 0);
+  const check = (11 - sum % 11) % 11;
+  return [isbn, digits + (check === 10 ? "X" : check)];
+}
+
 const isbnSchema = optionalTrimmed.refine(
-  (value) => !value || /^(?:\d{9}[\dXx]|\d{13})$/.test(value.replace(/[-\s]/g, "")),
-  "ISBN invalide.",
-);
+  (value) => !value || normalizeISBN(value),
+  "ISBN invalide. Vérifiez les 10 ou 13 caractères et le chiffre de contrôle.",
+).transform(normalizeISBN);
+
+const shelfSchema = z.string({ error: "Indiquez une étagère de A1 à E5." })
+  .transform(shelfCode)
+  .refine(Boolean, "Indiquez une étagère de A1 à E5.");
 
 export const bookSchema = z.object({
   titre: z.string().trim().min(1, "Le titre est obligatoire.").max(220, "Titre trop long."),
   sous_titre: optionalTrimmed,
   auteur: optionalTrimmed,
-  isbn: isbnSchema.transform((value) => value ? value.replace(/[-\s]/g, "").toUpperCase() : null),
+  isbn: isbnSchema,
   editeur: optionalTrimmed,
-  annee: optionalTrimmed.refine(
-    (value) => !value || /^\d{4}$/.test(value),
-    "L'année doit contenir 4 chiffres.",
+  annee: z.preprocess(
+    (value) => typeof value === "number" ? String(value) : value,
+    optionalTrimmed.refine((value) => !value || (/^\d{4}$/.test(value) && Number(value) >= 1000 && Number(value) <= 2100),
+      "L’année doit être comprise entre 1000 et 2100."),
   ),
   langue: optionalTrimmed,
   categorie: optionalTrimmed,
   tags: z.array(z.string().trim().min(1)).default([]),
-  emplacement: optionalTrimmed,
-  nb_pages: z.preprocess(
-    (value) => value === "" || value === null || value === undefined ? null : value,
-    z.coerce.number().int().min(1, "Le nombre de pages doit être positif.").nullable(),
-  ),
+  emplacement: shelfSchema,
   nb_exemplaires: z.coerce.number().int().min(1, "Minimum 1 exemplaire.").max(500, "Nombre trop élevé."),
   statut: z.enum(["disponible", "emprunte", "reserve", "perdu", "en_reparation"]).default("disponible"),
   couverture_url: optionalTrimmed.refine(
@@ -42,6 +69,7 @@ export const externalBookSchema = bookSchema
   .partial()
   .extend({
     titre: z.string().trim().min(1, "Le titre est obligatoire.").max(220, "Titre trop long."),
+    emplacement: shelfSchema,
   })
   .transform((book) => ({
     ...book,

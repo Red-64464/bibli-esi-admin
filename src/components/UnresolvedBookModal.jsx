@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Camera, FileText, ImagePlus, Loader2, X } from "lucide-react";
 import { supabase } from "../lib/supabase";
 import { compressImage, imageExtension, validateImageFile } from "../lib/images";
+import { normalizeISBN } from "../lib/validation";
 import { enqueueOfflineAction, shouldQueueWriteError } from "../lib/offlineQueue";
 
 function PhotoField({ label, help, file, onChange }) {
@@ -26,7 +27,7 @@ function PhotoField({ label, help, file, onChange }) {
         accept="image/jpeg,image/png,image/webp"
         capture="environment"
         className="hidden"
-        onChange={(event) => onChange(event.target.files?.[0] || null)}
+        onChange={(event) => { const selected = event.target.files?.[0]; event.target.value = ""; if (selected) onChange(selected); }}
       />
       {file ? (
         <div className="relative overflow-hidden rounded-lg border border-white/10 bg-black/20">
@@ -67,20 +68,21 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
   const [error, setError] = useState("");
 
   const runOcr = async () => {
-    const validation = validateFile(evidence);
+    const validation = validateFile(cover) || validateFile(evidence);
     if (validation) return setError("Ajoutez d'abord la photo du dos, du code ou de la page de titre.");
+    let worker;
     setProcessingOcr(true);
     setError("");
     try {
       const { createWorker } = await import("tesseract.js");
-      const worker = await createWorker(["fra", "eng"]);
-      const pages = await Promise.all([worker.recognize(cover), worker.recognize(evidence)]);
-      await worker.terminate();
+      worker = await createWorker(["fra", "eng"]);
+      const pages = [await worker.recognize(cover), await worker.recognize(evidence)];
       const text = pages.map((page) => page.data.text.trim()).filter(Boolean).join("\n\n").slice(0, 6000);
       setOcrText(text);
     } catch {
       setError("L'analyse du texte n'a pas pu aboutir. Les photos peuvent quand même être envoyées.");
     } finally {
+      await worker?.terminate().catch(() => undefined);
       setProcessingOcr(false);
     }
   };
@@ -101,8 +103,8 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
         const details = await lookupError.context?.json?.().catch(() => null);
         throw new Error(details?.error || "Lecture IA indisponible.");
       }
-      setSuggestedTitle(data?.suggestion?.titre || "");
-      setSuggestedAuthor(data?.suggestion?.auteur || "");
+      if (data?.suggestion?.titre) setSuggestedTitle(data.suggestion.titre);
+      if (data?.suggestion?.auteur) setSuggestedAuthor(data.suggestion.auteur);
       if (!data?.suggestion?.titre && !data?.suggestion?.auteur) setError("L’IA n’a pas pu lire de titre ou d’auteur. Les photos peuvent quand même être enregistrées.");
     } catch (err) {
       setError(err.message || "Lecture IA indisponible. Vous pouvez conserver les photos.");
@@ -111,6 +113,7 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
 
   const save = async (event) => {
     event.preventDefault();
+    if (saving || processingOcr || processingAi) return;
     if (!shelfNumber || !shelfLetter) {
       setError("Choisissez un chiffre de 1 à 5 et une lettre de A à E pour l’emplacement.");
       return;
@@ -121,18 +124,19 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
     setError("");
     // Garder le même identifiant si une panne survient après l'envoi d'une photo.
     const id = crypto.randomUUID();
+    let compressedCover, compressedEvidence;
     try {
       const { data: authData, error: authError } = await supabase.auth.getUser();
       if (authError) throw authError;
       if (!authData.user) throw new Error("Votre session a expiré. Reconnectez-vous.");
-      const compressedCover = await compressImage(cover, { maxInputSizeMb: 8, maxSizeMB: 0.9, maxWidthOrHeight: 1600 });
-      const compressedEvidence = await compressImage(evidence, { maxInputSizeMb: 8, maxSizeMB: 0.9, maxWidthOrHeight: 1600 });
+      compressedCover ??= await compressImage(cover, { maxInputSizeMb: 8, maxSizeMB: 0.9, maxWidthOrHeight: 1600 });
+      compressedEvidence ??= await compressImage(evidence, { maxInputSizeMb: 8, maxSizeMB: 0.9, maxWidthOrHeight: 1600 });
       const coverPath = `${id}/cover.${imageExtension(compressedCover)}`;
       const evidencePath = `${id}/evidence.${imageExtension(compressedEvidence)}`;
       const payload = {
         id,
         raw_scan: rawScan || null,
-        isbn: /^(?:\d{9}[\dX]|\d{13})$/.test(rawScan.replace(/[^0-9Xx]/g, "").toUpperCase()) ? rawScan.replace(/[^0-9Xx]/g, "").toUpperCase() : null,
+        isbn: normalizeISBN(rawScan),
         titre_suggere: suggestedTitle.trim() || null,
         auteur_suggere: suggestedAuthor.trim() || null,
         emplacement: `${shelfNumber}${shelfLetter}`,
@@ -158,18 +162,17 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
     } catch (err) {
       if (shouldQueueWriteError(err)) {
         try {
-          const compressedCover = await compressImage(cover, { maxInputSizeMb: 8, maxSizeMB: 0.9, maxWidthOrHeight: 1600 });
-          const compressedEvidence = await compressImage(evidence, { maxInputSizeMb: 8, maxSizeMB: 0.9, maxWidthOrHeight: 1600 });
+          compressedCover ??= await compressImage(cover, { maxInputSizeMb: 8, maxSizeMB: 0.9, maxWidthOrHeight: 1600 });
+          compressedEvidence ??= await compressImage(evidence, { maxInputSizeMb: 8, maxSizeMB: 0.9, maxWidthOrHeight: 1600 });
           const coverPath = `${id}/cover.${imageExtension(compressedCover)}`;
           const evidencePath = `${id}/evidence.${imageExtension(compressedEvidence)}`;
-          const isbn = rawScan.replace(/[^0-9Xx]/g, "").toUpperCase();
           await enqueueOfflineAction({
             type: "pending-book:create",
             label: `Livre à identifier : ${rawScan || `${shelfNumber}${shelfLetter}`}`,
             payload: {
               id,
               raw_scan: rawScan || null,
-              isbn: /^(?:\d{9}[\dX]|\d{13})$/.test(isbn) ? isbn : null,
+              isbn: normalizeISBN(rawScan),
               titre_suggere: suggestedTitle.trim() || null,
               auteur_suggere: suggestedAuthor.trim() || null,
               emplacement: `${shelfNumber}${shelfLetter}`,
@@ -202,21 +205,21 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
   };
 
   return (
-    <MotionOverlay className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-4 py-8">
+    <MotionOverlay role="dialog" aria-modal="true" aria-label="Livre à identifier" className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-4 py-8">
       <form data-motion-panel onSubmit={save} className="w-full max-w-2xl rounded-2xl border border-white/10 bg-biblio-card shadow-2xl">
         <div className="flex items-start justify-between gap-4 border-b border-white/10 px-6 py-5">
           <div>
             <h2 className="flex items-center gap-2 text-lg font-semibold"><Camera className="h-5 w-5 text-biblio-accent" /> {rawScan ? "Livre à identifier plus tard" : "Ajouter un livre à identifier"}</h2>
             <p className="mt-1 text-sm text-biblio-muted">{rawScan ? "Le livre n'a pas pu être identifié : il est peut-être absent des catalogues ou certains sont indisponibles." : "Ajoutez les deux photos du livre pour que l'équipe puisse l'identifier."} Les photos sont privées et visibles seulement par le personnel autorisé.</p>
           </div>
-          <button type="button" onClick={onClose} className="text-biblio-muted hover:text-biblio-danger" aria-label="Fermer"><X className="h-5 w-5" /></button>
+          <button type="button" onClick={onClose} disabled={saving} className="text-biblio-muted hover:text-biblio-danger" aria-label="Fermer"><X className="h-5 w-5" /></button>
         </div>
-        <div className="space-y-5 p-6">
+        <fieldset disabled={processingAi || processingOcr || saving} className="min-w-0 space-y-5 p-6">
           {rawScan && <p className="rounded-lg bg-white/5 p-3 font-mono text-xs text-biblio-muted">ISBN / code scanné (rempli automatiquement) : {rawScan}</p>}
-          {error && <p className="flex gap-2 rounded-lg bg-biblio-danger/10 p-3 text-sm text-biblio-danger"><AlertCircle className="h-4 w-4 shrink-0" />{error}</p>}
+          {error && <p role="alert" className="flex gap-2 rounded-lg bg-biblio-danger/10 p-3 text-sm text-biblio-danger"><AlertCircle className="h-4 w-4 shrink-0" />{error}</p>}
           <div className="grid gap-5 sm:grid-cols-2">
-            <PhotoField label="1. Recto : couverture du livre" help="Cadrez toute la couverture, nette et bien éclairée." file={cover} onChange={(file) => { setCover(file); setError(""); }} />
-            <PhotoField label="2. Verso : dos du livre" help="Photographiez le dos avec son ISBN ; si besoin, utilisez la page de titre." file={evidence} onChange={(file) => { setEvidence(file); setError(""); }} />
+            <PhotoField label="1. Recto : couverture du livre" help="Cadrez toute la couverture, nette et bien éclairée." file={cover} onChange={(file) => { setCover(file); setOcrText(""); setError(""); }} />
+            <PhotoField label="2. Verso : dos du livre" help="Photographiez le dos avec son ISBN ; si besoin, utilisez la page de titre." file={evidence} onChange={(file) => { setEvidence(file); setOcrText(""); setError(""); }} />
           </div>
           <div className="space-y-3 rounded-lg border border-white/10 p-3">
             <button type="button" disabled={processingAi || !cover || !evidence} onClick={readPhotosWithAi} className="flex items-center gap-2 text-sm text-biblio-accent disabled:opacity-50">{processingAi && <Loader2 className="h-4 w-4 animate-spin" />}{processingAi ? "Lecture IA en cours…" : "Proposer le titre et l’auteur avec l’IA"}</button>
@@ -248,8 +251,8 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
             <p className="text-xs text-biblio-muted">{shelfLetter && shelfNumber ? `Rangée choisie : ${shelfLetter}${shelfNumber}` : "Exemple : A1"}</p>
           </fieldset>
           <label className="block text-xs font-medium text-biblio-muted">Note pour l&apos;équipe (optionnel)<textarea value={notes} onChange={(event) => setNotes(event.target.value)} className="mt-1 h-20 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-biblio-text" placeholder="Ex. Édition abîmée, titre difficile à lire…" /></label>
-        </div>
-        <div className="flex justify-end gap-3 border-t border-white/10 px-6 py-4"><button type="button" onClick={onClose} className="rounded-lg bg-white/10 px-4 py-2.5 text-sm">Annuler</button><button disabled={saving} className="flex items-center gap-2 rounded-lg bg-biblio-accent px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">{saving && <Loader2 className="h-4 w-4 animate-spin" />} Envoyer dans « À identifier »</button></div>
+        </fieldset>
+        <div className="flex flex-wrap justify-end gap-3 border-t border-white/10 px-6 py-4"><button type="button" onClick={onClose} disabled={saving} className="rounded-lg bg-white/10 px-4 py-2.5 text-sm">Annuler</button><button disabled={saving || processingAi || processingOcr} className="flex items-center gap-2 rounded-lg bg-biblio-accent px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">{saving && <Loader2 className="h-4 w-4 animate-spin" />} Envoyer dans « À identifier »</button></div>
       </form>
     </MotionOverlay>
   );

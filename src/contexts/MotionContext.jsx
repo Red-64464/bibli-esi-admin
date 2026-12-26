@@ -1,8 +1,8 @@
 import PropTypes from "prop-types";
-import { createContext, useContext, useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
+import { MotionContext } from "./useAdminMotion";
 import { MotionConfig } from "motion/react";
 
-const MotionContext = createContext(null);
 const storageKey = "bibliesi-admin-motion";
 
 export function AdminMotionProvider({ children }) {
@@ -31,10 +31,6 @@ export function AdminMotionProvider({ children }) {
       </MotionConfig>
     </MotionContext.Provider>
   );
-}
-
-export function useAdminMotion() {
-  return useContext(MotionContext);
 }
 
 if (import.meta.env.DEV) {

@@ -1,3 +1,4 @@
+import { usePermissions } from "../contexts/usePermissions";
 import PropTypes from "prop-types";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useSearchParams, Link } from "react-router-dom";
@@ -14,26 +15,19 @@ import {
 } from "lucide-react";
 
 export default function RechercheGlobale() {
+  const { can } = usePermissions();
   const [searchParams, setSearchParams] = useSearchParams();
   const initialQ = searchParams.get("q") || "";
   const [query, setQuery] = useState(initialQ);
   const debouncedQuery = useDebounce(query, 400);
+  const typed = useRef(false);
   const [results, setResults] = useState({ livres: [], etudiants: [], prets: [] });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [hasSearched, setHasSearched] = useState(false);
 
-  // Raccourci clavier Ctrl+K / Cmd+K
-  useEffect(() => {
-    const handler = (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "k") {
-        e.preventDefault();
-        document.getElementById("global-search-input")?.focus();
-      }
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, []);
+  // La recherche de l'en-tête peut changer l'URL sans remonter cette page.
+  useEffect(() => { typed.current = false; setQuery(initialQ); }, [initialQ]);
 
   const searchRequest = useRef(0);
   const doSearch = useCallback(async (q) => {
@@ -51,25 +45,29 @@ export default function RechercheGlobale() {
       const { data, error: searchError } = await supabase.rpc("bibli_search_admin", { search_term: q });
       if (requestId !== searchRequest.current) return;
       if (searchError) throw searchError;
-      setResults(data);
+      setResults({
+        livres: can("livres_voir") ? data?.livres ?? [] : [],
+        etudiants: can("etudiants_voir") ? data?.etudiants ?? [] : [],
+        prets: can("prets_voir") ? data?.prets ?? [] : [],
+      });
       setHasSearched(true);
     } catch (err) {
-      if (requestId === searchRequest.current) setError("Erreur de recherche : " + err.message);
+      if (requestId === searchRequest.current) { setHasSearched(false); setError("Erreur de recherche : " + err.message); }
     } finally {
       if (requestId === searchRequest.current) setLoading(false);
     }
-  }, []);
+  }, [can]);
 
-  useRealtimeTables(["bibli_livres", "bibli_etudiants", "bibli_prets"], () => doSearch(debouncedQuery));
+  useRealtimeTables(["bibli_livres", "bibli_etudiants", "bibli_prets"], () => doSearch(initialQ));
+  useEffect(() => {
+    doSearch(initialQ);
+  }, [initialQ, doSearch]);
 
   useEffect(() => {
-    doSearch(debouncedQuery);
-    if (debouncedQuery) {
-      setSearchParams({ q: debouncedQuery }, { replace: true });
-    } else {
-      setSearchParams({}, { replace: true });
+    if (typed.current && query === debouncedQuery && debouncedQuery !== initialQ) {
+      setSearchParams(debouncedQuery ? { q: debouncedQuery } : {}, { replace: true });
     }
-  }, [debouncedQuery, doSearch, setSearchParams]);
+  }, [debouncedQuery, initialQ, query, setSearchParams]);
 
   const totalResults =
     results.livres.length + results.etudiants.length + results.prets.length;
@@ -90,10 +88,11 @@ export default function RechercheGlobale() {
       <div className="relative">
         <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-biblio-muted pointer-events-none" />
         <input
+          aria-label="Rechercher un livre, un étudiant ou un prêt"
           id="global-search-input"
           type="text"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => { typed.current = true; setQuery(e.target.value); }}
           placeholder="Rechercher un livre, un étudiant, un prêt… (Ctrl+K)"
           autoFocus
           className="w-full pl-12 pr-4 py-4 bg-biblio-card border border-white/10 rounded-xl text-biblio-text placeholder-biblio-muted focus:outline-none focus:ring-2 focus:ring-biblio-accent text-base"
@@ -111,7 +110,7 @@ export default function RechercheGlobale() {
       )}
 
       {/* Résultats */}
-      {hasSearched && !loading && (
+      {hasSearched && !loading && query === initialQ && (
         <>
           {totalResults === 0 ? (
             <div className="text-center py-12 text-biblio-muted">
@@ -134,7 +133,7 @@ export default function RechercheGlobale() {
                   {results.livres.map((l) => (
                     <Link
                       key={l.id}
-                      to="/livres"
+                      to={`/livres?q=${encodeURIComponent(l.isbn || l.titre)}`}
                       className="flex items-center justify-between px-4 py-3 hover:bg-white/5 transition-colors"
                     >
                       <div className="min-w-0">
@@ -142,7 +141,7 @@ export default function RechercheGlobale() {
                           {l.titre}
                         </p>
                         <p className="text-xs text-biblio-muted">
-                          {l.auteur || "Auteur inconnu"} · ISBN: {l.isbn}
+                          {l.auteur || "Auteur inconnu"} {l.isbn && "· ISBN " + l.isbn}
                         </p>
                       </div>
                       <span
@@ -152,7 +151,7 @@ export default function RechercheGlobale() {
                             : "bg-biblio-warning/20 text-biblio-warning"
                         }`}
                       >
-                        {l.disponible ? "Disponible" : "Emprunté"}
+                        {l.disponible ? "Disponible" : ({ perdu: "Perdu", reserve: "Réservé", en_reparation: "En réparation" }[l.statut] ?? "Emprunté")}
                       </span>
                     </Link>
                   ))}
@@ -201,7 +200,7 @@ export default function RechercheGlobale() {
                     return (
                       <Link
                         key={p.id}
-                        to="/prets"
+                        to={`/prets?statut=tous&q=${encodeURIComponent(p.livres?.titre || "")}`}
                         className="flex items-center justify-between px-4 py-3 hover:bg-white/5 transition-colors"
                       >
                         <div className="min-w-0">
@@ -244,7 +243,7 @@ export default function RechercheGlobale() {
         <div className="text-center py-12 text-biblio-muted">
           <Search className="w-12 h-12 mx-auto mb-4 opacity-30" />
           <p>Tapez au moins 2 caractères pour rechercher</p>
-          <p className="text-sm mt-1 opacity-60">
+          <p className="text-sm mt-1">
             Raccourci : Ctrl+K (Windows/Linux) ou Cmd+K (Mac)
           </p>
         </div>

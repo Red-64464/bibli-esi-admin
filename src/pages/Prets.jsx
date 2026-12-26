@@ -1,10 +1,14 @@
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
-import { useState, useEffect } from "react";
-import { useLocation } from "react-router-dom";
+import { useState, useEffect, useRef } from "react";
+import { useLocation, useSearchParams } from "react-router-dom";
+import { usePermissions } from "../contexts/usePermissions";
+import { readAllRows } from "../lib/readAllRows";
+import { getSettings } from "../lib/settings";
+import { libraryDay, loanDates, updateLoanDates } from "../lib/circulation";
 import { supabase } from "../lib/supabase";
 import { logActivity } from "../lib/activityLog";
-import { useAuth } from "../contexts/AuthContext";
+import { useAuth } from "../contexts/useAuth";
 import { getPretStatut, useDebounce, formatDate } from "../lib/utils";
 import { sendEmail, buildLoanConfirmationEmail } from "../lib/email";
 import { useRealtimeTables } from "../lib/realtime";
@@ -35,7 +39,13 @@ const PAGE_SIZE = 25;
 
 export default function Prets() {
   const { session } = useAuth();
+  const { can } = usePermissions();
+  const canCreate = can("prets_creer");
+  const lastRequest = useRef(0);
+  const [settings, setSettings] = useState(null);
+  const [returning, setReturning] = useState(false);
   const location = useLocation();
+  const [searchParams] = useSearchParams();
   const [prets, setPrets] = useState([]);
   const [livres, setLivres] = useState([]);
   const [etudiants, setEtudiants] = useState([]);
@@ -56,37 +66,35 @@ export default function Prets() {
   const [editForm, setEditForm] = useState(null);
   const [editLoading, setEditLoading] = useState(false);
 
-  const today = new Date().toISOString().slice(0, 10);
-  const defaultRetour = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
-  const defaultRappel = new Date(Date.now() + 12 * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
-
-  const [form, setForm] = useState({
-    livre_id: "",
-    etudiant_id: "",
-    date_pret: today,
-    date_retour_prevue: defaultRetour,
-    date_rappel: defaultRappel,
-    notes: "",
-  });
+  const today = libraryDay();
+  const [form, setForm] = useState({ livre_id: "", etudiant_id: "", notes: "" });
+  const dates = loanDates(settings || {}, today);
+  const newLoan = { ...dates, ...form };
 
   useEffect(() => {
     fetchData();
   }, []);
 
+  // Les raccourcis du tableau de bord et de la recherche peuvent changer
+  // les paramètres sans que le routeur remonte la page des prêts.
+  useEffect(() => {
+    const status = searchParams.get("statut");
+    setFiltre(["en_cours", "en_retard", "historique", "tous"].includes(status) ? status : "en_cours");
+    setSearchInput(searchParams.get("q") || "");
+    setPage(1);
+    setShowForm(false);
+  }, [searchParams, location.key]);
+
   useEffect(() => {
     const { livreId, etudiantId } = location.state || {};
-    if (!livreId && !etudiantId) return;
+    if (!canCreate || (!livreId && !etudiantId)) return;
     setForm((current) => ({
       ...current,
       livre_id: livreId || current.livre_id,
       etudiant_id: etudiantId || current.etudiant_id,
     }));
     setShowForm(true);
-  }, [location.key, location.state]);
+  }, [location.key, location.state, canCreate]);
 
   useRealtimeTables(["bibli_prets", "bibli_livres", "bibli_etudiants", "bibli_settings"], () => fetchData());
 
@@ -96,31 +104,27 @@ export default function Prets() {
   }, [filtre, search]);
 
   const fetchData = async () => {
+    const request = ++lastRequest.current;
     try {
-      setLoading(true);
-      const [pretsRes, livresRes, etudiantsRes] = await Promise.all([
-        supabase
-          .from("bibli_prets")
-          .select("*, livres:bibli_livres(titre, isbn, auteur, editeur, annee, categorie, couverture_url, langue, emplacement), etudiants:bibli_etudiants(nom, prenom, email, numero_etudiant)")
-          .order("date_pret", { ascending: false }),
-        supabase
-          .from("bibli_livres")
-          .select("id, titre, isbn")
-          .eq("disponible", true),
-        supabase
-          .from("bibli_etudiants")
-          .select("id, nom, prenom, email, numero_etudiant"),
+      const [loans, books, students, prefs] = await Promise.all([
+        readAllRows(() => supabase.from("bibli_prets")
+          .select("*, livres:bibli_livres(titre, isbn, auteur, editeur, annee, categorie, couverture_url, langue, emplacement), etudiants:bibli_etudiants(nom, prenom, email, numero_etudiant)", { count: "exact" })),
+        readAllRows(() => supabase.from("bibli_livres")
+          .select("id, titre, isbn", { count: "exact" }).eq("disponible", true)),
+        readAllRows(() => supabase.from("bibli_etudiants")
+          .select("id, nom, prenom, email, numero_etudiant", { count: "exact" })),
+        getSettings(),
       ]);
-      if (pretsRes.error) throw pretsRes.error;
-      if (livresRes.error) throw livresRes.error;
-      if (etudiantsRes.error) throw etudiantsRes.error;
-      setPrets(pretsRes.data || []);
-      setLivres(livresRes.data || []);
-      setEtudiants(etudiantsRes.data || []);
+      if (request !== lastRequest.current) return;
+      setPrets(loans.sort((a, b) => b.date_pret.localeCompare(a.date_pret) || b.created_at.localeCompare(a.created_at)));
+      setLivres(books.sort((a, b) => a.titre.localeCompare(b.titre, "fr")));
+      setEtudiants(students.sort((a, b) => a.nom.localeCompare(b.nom, "fr")));
+      setSettings(prefs);
+      setError((message) => message.startsWith("Impossible de charger") ? "" : message);
     } catch (err) {
-      setError("Impossible de charger les données : " + err.message);
+      if (request === lastRequest.current) setError("Impossible de charger les données : " + err.message);
     } finally {
-      setLoading(false);
+      if (request === lastRequest.current) setLoading(false);
     }
   };
 
@@ -138,6 +142,7 @@ export default function Prets() {
   });
 
   const openEditPret = (pret) => {
+    setError("");
     setEditPret(pret);
     setStudentSearch("");
     setEditForm({
@@ -152,16 +157,39 @@ export default function Prets() {
 
   const handleCreatePret = async (e) => {
     e.preventDefault();
-    if (creating || !form.livre_id || !form.etudiant_id) return;
+    if (!canCreate || !settings || creating || !form.livre_id || !form.etudiant_id) return;
+    const { data: validatedLoan, error: validationError } = parseOrMessage(loanSchema, newLoan);
+    if (validationError) return setError(validationError);
+    const payload = { ...validatedLoan, id: crypto.randomUUID() };
     setCreating(true);
     try {
-      const { data: validatedLoan, error: validationError } = parseOrMessage(loanSchema, form);
-      if (validationError) {
-        setError(validationError);
-        return;
-      }
-      const { error: insertError } = await supabase.from("bibli_prets").insert(validatedLoan);
+      const { error: insertError } = await supabase.from("bibli_prets").insert(payload).select("id").single();
       if (insertError) throw insertError;
+    } catch (err) {
+      if (!shouldQueueWriteError(err)) {
+        setCreating(false);
+        return setError("Erreur lors du prêt : " + err.message);
+      }
+      try {
+        await enqueueOfflineAction({
+          type: "loan:create",
+          label: `Prêt : ${livres.find((l) => l.id === payload.livre_id)?.titre || "livre"}`,
+          payload,
+        });
+        setShowForm(false);
+        setForm({ livre_id: "", etudiant_id: "", notes: "" });
+        setStudentSearch("");
+        setError("Prêt enregistré sur cet appareil. La disponibilité sera vérifiée à la synchronisation.");
+      } catch (queueError) {
+        setError("Sauvegarde locale impossible : " + queueError.message);
+      } finally {
+        setCreating(false);
+      }
+      return;
+    }
+
+    try {
+      setError("");
 
       // Journaliser l'activité
       const livreNom =
@@ -174,7 +202,7 @@ export default function Prets() {
       });
 
       // Envoyer email de confirmation si l'étudiant a un email
-      if (etudNom?.email) {
+      if (etudNom?.email && can("notifications")) {
         const { subject, text, titre: t, dateRetour: dr, templateType } = buildLoanConfirmationEmail({
           prenom: etudNom.prenom,
           nom: etudNom.nom,
@@ -182,47 +210,14 @@ export default function Prets() {
           datePret: validatedLoan.date_pret,
           dateRetour: validatedLoan.date_retour_prevue,
         });
-        sendEmail({ to: etudNom.email, toName: `${etudNom.prenom} ${etudNom.nom}`, subject, text, titre: t, dateRetour: dr, templateType }); // fire & forget
+        void sendEmail({ to: etudNom.email, toName: `${etudNom.prenom} ${etudNom.nom}`, subject, text, titre: t, dateRetour: dr, templateType })
+          .catch(() => setError("Prêt enregistré. L’e-mail de confirmation n’a pas pu être envoyé."));
       }
 
       setShowForm(false);
-      setForm({
-        livre_id: "",
-        etudiant_id: "",
-        date_pret: today,
-        date_retour_prevue: defaultRetour,
-        date_rappel: defaultRappel,
-        notes: "",
-      });
-      setError("");
+      setForm({ livre_id: "", etudiant_id: "", notes: "" });
+      setStudentSearch("");
       await fetchData();
-    } catch (err) {
-      if (shouldQueueWriteError(err)) {
-        const { data: validatedLoan } = parseOrMessage(loanSchema, form);
-        if (validatedLoan) {
-          await enqueueOfflineAction({
-            type: "loan:create",
-            label: `Prêt : ${livres.find((l) => l.id === validatedLoan.livre_id)?.titre || "livre"}`,
-            payload: {
-              ...validatedLoan,
-              statut: "en_cours",
-              rendu: false,
-            },
-          });
-          setShowForm(false);
-          setForm({
-            livre_id: "",
-            etudiant_id: "",
-            date_pret: today,
-            date_retour_prevue: defaultRetour,
-            date_rappel: defaultRappel,
-            notes: "",
-          });
-          setError("Supabase est indisponible : le prêt est sauvegardé localement et sera synchronisé plus tard.");
-          return;
-        }
-      }
-      setError("Erreur lors du prêt : " + err.message);
     } finally {
       setCreating(false);
     }
@@ -230,7 +225,7 @@ export default function Prets() {
 
   const handleEditPretSave = async (e) => {
     e.preventDefault();
-    if (!editPret || !editForm?.livre_id || !editForm?.etudiant_id) return;
+    if (!can("prets_retourner") || editLoading || !editPret || !editForm?.livre_id || !editForm?.etudiant_id) return;
     setEditLoading(true);
     setError("");
     try {
@@ -240,11 +235,15 @@ export default function Prets() {
         return;
       }
       const newLivreId = validatedLoan.livre_id;
-      const { error: updateError } = await supabase
+      const { data: updated, error: updateError } = await supabase
         .from("bibli_prets")
-        .update(validatedLoan)
-        .eq("id", editPret.id);
+        .update(editPret.rendu ? validatedLoan : { ...validatedLoan, statut: "en_cours" })
+        .eq("id", editPret.id)
+        .eq("updated_at", editPret.updated_at)
+        .select("id")
+        .maybeSingle();
       if (updateError) throw updateError;
+      if (!updated) throw new Error("Ce prêt a changé ou vous n’avez pas les droits nécessaires. Rouvrez sa fiche.");
 
       const livreNom = livres.find((l) => l.id === newLivreId)?.titre || editPret.livres?.titre || editPret.bibli_livres?.titre || "Livre";
       const etudiant = etudiants.find((item) => item.id === validatedLoan.etudiant_id);
@@ -266,20 +265,28 @@ export default function Prets() {
 
   const handleReturn = async (pretId, livreId) => {
     // Ouvrir la modale de confirmation
-    setConfirmReturn({ pretId, livreId });
+    setConfirmReturn({ pretId, livreId, updatedAt: prets.find(p => p.id === pretId)?.updated_at });
   };
 
   const doReturn = async (pretId) => {
+    if (returning || !can("prets_retourner")) return;
+    setReturning(true);
+    setError("");
     try {
-      const { error: err1 } = await supabase
+      const { data: returned, error: err1 } = await supabase
         .from("bibli_prets")
         .update({
           rendu: true,
           date_retour: new Date().toISOString(),
           statut: "retourné",
         })
-        .eq("id", pretId);
+        .eq("id", pretId)
+        .eq("rendu", false)
+        .eq("updated_at", confirmReturn.updatedAt)
+        .select("id")
+        .maybeSingle();
       if (err1) throw err1;
+      if (!returned) throw new Error("Prêt déjà rendu, modifié ou inaccessible. Vérifiez sa fiche.");
       // Journaliser le retour
       const pret = prets.find((p) => p.id === pretId);
       await logActivity({
@@ -292,15 +299,13 @@ export default function Prets() {
     } catch (err) {
       setError("Erreur lors du retour : " + err.message);
     } finally {
+      setReturning(false);
       setConfirmReturn(null);
     }
   };
 
   const handleExport = async (format) => {
-    const { data } = await supabase
-      .from("bibli_prets")
-      .select("*, livres:bibli_livres(titre, isbn), etudiants:bibli_etudiants(nom, prenom, email)");
-    const rows = (data || []).map((p) => ({
+    const rows = prets.map((p) => ({
       Livre: (p.livres ?? p.bibli_livres)?.titre || "",
       ISBN: (p.livres ?? p.bibli_livres)?.isbn || "",
       Étudiant: (p.etudiants ?? p.bibli_etudiants) ? `${(p.etudiants ?? p.bibli_etudiants).prenom} ${(p.etudiants ?? p.bibli_etudiants).nom}` : "",
@@ -311,7 +316,7 @@ export default function Prets() {
       Statut: getPretStatut(p),
       Notes: p.notes || "",
     }));
-    const filename = `prets_${new Date().toISOString().slice(0, 10)}`;
+    const filename = `prets_${today}`;
     if (format === "csv") exportCSV(rows, filename);
     else if (format === "excel") exportExcel(rows, filename, "Prêts");
     else exportJSON(rows, filename);
@@ -332,6 +337,7 @@ export default function Prets() {
       setStudentSearch("");
       setForm((f) => ({ ...f, etudiant_id: found.id }));
     } else {
+      setForm((f) => ({ ...f, etudiant_id: "" }));
       setError(`Aucun étudiant trouvé pour le code scanné: ${cleaned}`);
     }
   };
@@ -344,8 +350,9 @@ export default function Prets() {
     if (filtre === "historique" && s !== "retourné") return false;
     // Filtre par recherche
     if (search) {
-      const q = search.toLowerCase();
-      const livreMatch = ((p.livres ?? p.bibli_livres)?.titre || "").toLowerCase().includes(q);
+      const q = search.trim().toLowerCase();
+      const book = p.livres ?? p.bibli_livres;
+      const livreMatch = [book?.titre, book?.isbn].some(value => value?.toLowerCase().includes(q));
       const etudiant = p.etudiants ?? p.bibli_etudiants;
       const etudMatch = etudiant
         ? `${etudiant.prenom} ${etudiant.nom} ${etudiant.email || ""} ${etudiant.numero_etudiant || ""}`.toLowerCase().includes(q)
@@ -360,10 +367,8 @@ export default function Prets() {
   ).length;
 
   const totalPages = Math.max(1, Math.ceil(pretsFiltres.length / PAGE_SIZE));
-  const pretsPaged = pretsFiltres.slice(
-    (page - 1) * PAGE_SIZE,
-    page * PAGE_SIZE,
-  );
+  const currentPage = Math.min(page, totalPages);
+  const pretsPaged = pretsFiltres.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
   const editBookOptions = editPret && !livres.some((livre) => livre.id === editPret.livre_id)
     ? [
         {
@@ -396,12 +401,14 @@ export default function Prets() {
         </div>
         <div className="flex gap-3">
           <button
+            disabled={loading || !prets.length}
             onClick={() => setShowExportModal(true)}
             className="px-4 py-2.5 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg font-medium transition-colors flex items-center gap-2 text-sm"
           >
             <Download className="w-4 h-4" /> Export
           </button>
           <button
+            disabled={!canCreate || creating || !settings}
             onClick={() => setShowForm(!showForm)}
             className="px-5 py-2.5 bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg font-medium transition-colors flex items-center gap-2"
           >
@@ -411,7 +418,7 @@ export default function Prets() {
       </div>
 
       {/* Formulaire nouveau prêt */}
-      {showForm && (
+      {showForm && canCreate && settings && (
         <form
           onSubmit={handleCreatePret}
           className="bg-biblio-card rounded-xl border border-white/10 p-6 space-y-5"
@@ -419,10 +426,11 @@ export default function Prets() {
           <h2 className="text-lg font-semibold">Nouveau prêt</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="loan-book" className="text-xs font-medium text-biblio-muted block mb-1">
                 Livre disponible *
               </label>
               <select
+                id="loan-book"
                 value={form.livre_id}
                 onChange={(e) => setForm({ ...form, livre_id: e.target.value })}
                 required
@@ -432,36 +440,38 @@ export default function Prets() {
                 <option value="">-- Choisir un livre --</option>
                 {livres.map((l) => (
                   <option key={l.id} value={l.id}>
-                    {l.titre} (ISBN: {l.isbn})
+                    {l.titre}{l.isbn ? ` · ${l.isbn}` : ""}
                   </option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="loan-student-search" className="text-xs font-medium text-biblio-muted block mb-1">
                 Étudiant *
               </label>
               <input
+                id="loan-student-search"
                 type="search"
                 value={studentSearch}
                 onChange={(e) => setStudentSearch(e.target.value)}
-                placeholder="Chercher par matricule, nom ou prénom"
+                placeholder="Matricule, nom ou prénom"
                 className={INPUT_CLASS + " w-full mb-2"}
               />
-              <div className="flex gap-2">
+              <div className="flex flex-col gap-2 xl:flex-row">
                 <select
+                  aria-label="Étudiant à sélectionner"
                   value={form.etudiant_id}
                   onChange={(e) =>
                     setForm({ ...form, etudiant_id: e.target.value })
                   }
                   required
-                  className={INPUT_CLASS + " flex-1"}
+                  className={INPUT_CLASS + " w-full min-w-0 xl:flex-1"}
                   style={{ colorScheme: "dark" }}
                 >
                   <option value="">-- Choisir un étudiant --</option>
                   {filteredEtudiantsForForm.map((e) => (
                     <option key={e.id} value={e.id}>
-                      {e.prenom} {e.nom} ({e.numero_etudiant || "sans numéro"})
+                      {e.prenom} {e.nom}{e.nom !== e.numero_etudiant ? ` (${e.numero_etudiant || "sans numéro"})` : ""}
                     </option>
                   ))}
                 </select>
@@ -475,39 +485,45 @@ export default function Prets() {
               </div>
             </div>
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="loan-start" className="text-xs font-medium text-biblio-muted block mb-1">
                 Date du prêt
               </label>
               <input
+                id="loan-start"
                 type="date"
-                value={form.date_pret}
+                value={newLoan.date_pret}
+                required
                 onChange={(e) =>
-                  setForm({ ...form, date_pret: e.target.value })
+                  setForm(updateLoanDates(newLoan, "date_pret", e.target.value, settings))
                 }
                 className={INPUT_CLASS + " w-full"}
               />
             </div>
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="loan-due" className="text-xs font-medium text-biblio-muted block mb-1">
                 Date de retour prévue
               </label>
               <input
+                id="loan-due"
                 type="date"
-                value={form.date_retour_prevue}
+                value={newLoan.date_retour_prevue}
                 onChange={(e) =>
-                  setForm({ ...form, date_retour_prevue: e.target.value })
+                  setForm(updateLoanDates(newLoan, "date_retour_prevue", e.target.value, settings))
                 }
                 className={INPUT_CLASS + " w-full"}
-                min={form.date_pret}
+                min={newLoan.date_pret}
               />
             </div>
             <div>
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="loan-reminder" className="text-xs font-medium text-biblio-muted block mb-1">
                 Date de rappel
               </label>
               <input
+                id="loan-reminder"
                 type="date"
-                value={form.date_rappel}
+                value={newLoan.date_rappel}
+                min={newLoan.date_pret}
+                max={newLoan.date_retour_prevue}
                 onChange={(e) =>
                   setForm({ ...form, date_rappel: e.target.value })
                 }
@@ -515,10 +531,11 @@ export default function Prets() {
               />
             </div>
             <div className="sm:col-span-2">
-              <label className="text-xs font-medium text-biblio-muted block mb-1">
+              <label htmlFor="loan-notes" className="text-xs font-medium text-biblio-muted block mb-1">
                 Notes
               </label>
               <textarea
+                id="loan-notes"
                 rows={2}
                 value={form.notes}
                 onChange={(e) => setForm({ ...form, notes: e.target.value })}
@@ -546,7 +563,7 @@ export default function Prets() {
         </form>
       )}
 
-      {error && (
+      {error && !editPret && (
         <div className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           {error}
@@ -558,6 +575,7 @@ export default function Prets() {
         <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-biblio-muted pointer-events-none" />
         <input
           type="text"
+          aria-label="Rechercher un prêt"
           value={searchInput}
           onChange={(e) => setSearchInput(e.target.value)}
           placeholder="Rechercher par livre ou étudiant…"
@@ -578,6 +596,7 @@ export default function Prets() {
         ].map(({ key, label }) => (
           <button
             key={key}
+            aria-pressed={filtre === key}
             onClick={() => setFiltre(key)}
             className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
               filtre === key
@@ -656,7 +675,7 @@ export default function Prets() {
 
           {/* Pagination */}
           {totalPages > 1 && (
-            <Pagination page={page} totalPages={totalPages} onPage={setPage} />
+            <Pagination page={currentPage} totalPages={totalPages} onPage={setPage} />
           )}
         </>
       )}
@@ -670,6 +689,7 @@ export default function Prets() {
                 Modifier le prêt
               </h2>
               <button
+                aria-label="Fermer"
                 onClick={() => {
                   setEditPret(null);
                   setEditForm(null);
@@ -680,12 +700,14 @@ export default function Prets() {
               </button>
             </div>
             <form onSubmit={handleEditPretSave} className="p-6 space-y-5">
+              {error && <p role="alert" className="text-sm text-biblio-danger">{error}</p>}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="text-xs font-medium text-biblio-muted block mb-1">
+                  <label htmlFor="loan-edit-book" className="text-xs font-medium text-biblio-muted block mb-1">
                     Livre *
                   </label>
                   <select
+                    id="loan-edit-book"
                     value={editForm.livre_id}
                     onChange={(e) => setEditForm({ ...editForm, livre_id: e.target.value })}
                     required
@@ -695,23 +717,25 @@ export default function Prets() {
                     <option value="">-- Choisir un livre --</option>
                     {editBookOptions.map((livre) => (
                       <option key={livre.id} value={livre.id}>
-                        {livre.titre} (ISBN: {livre.isbn || "—"})
+                        {livre.titre}{livre.isbn ? ` · ${livre.isbn}` : ""}
                       </option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-biblio-muted block mb-1">
+                  <label htmlFor="loan-edit-student-search" className="text-xs font-medium text-biblio-muted block mb-1">
                     Étudiant *
                   </label>
                   <input
+                    id="loan-edit-student-search"
                     type="search"
                     value={studentSearch}
                     onChange={(e) => setStudentSearch(e.target.value)}
-                    placeholder="Chercher par matricule, nom ou prénom"
+                    placeholder="Matricule, nom ou prénom"
                     className={INPUT_CLASS + " w-full mb-2"}
                   />
                   <select
+                    aria-label="Étudiant à sélectionner"
                     value={editForm.etudiant_id}
                     onChange={(e) => setEditForm({ ...editForm, etudiant_id: e.target.value })}
                     required
@@ -721,50 +745,57 @@ export default function Prets() {
                     <option value="">-- Choisir un étudiant --</option>
                     {filteredEtudiantsForForm.map((etudiant) => (
                       <option key={etudiant.id} value={etudiant.id}>
-                        {etudiant.prenom} {etudiant.nom} ({etudiant.numero_etudiant || "sans numéro"})
+                        {etudiant.prenom} {etudiant.nom}{etudiant.nom !== etudiant.numero_etudiant ? ` (${etudiant.numero_etudiant || "sans numéro"})` : ""}
                       </option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-biblio-muted block mb-1">
+                  <label htmlFor="loan-edit-start" className="text-xs font-medium text-biblio-muted block mb-1">
                     Date du prêt
                   </label>
                   <input
+                    id="loan-edit-start"
                     type="date"
                     value={editForm.date_pret}
-                    onChange={(e) => setEditForm({ ...editForm, date_pret: e.target.value })}
+                    required
+                    onChange={(e) => setEditForm(updateLoanDates(editForm, "date_pret", e.target.value, settings))}
                     className={INPUT_CLASS + " w-full"}
                   />
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-biblio-muted block mb-1">
+                  <label htmlFor="loan-edit-due" className="text-xs font-medium text-biblio-muted block mb-1">
                     Date de retour prévue
                   </label>
                   <input
+                    id="loan-edit-due"
                     type="date"
                     value={editForm.date_retour_prevue}
-                    onChange={(e) => setEditForm({ ...editForm, date_retour_prevue: e.target.value })}
+                    onChange={(e) => setEditForm(updateLoanDates(editForm, "date_retour_prevue", e.target.value, settings))}
                     className={INPUT_CLASS + " w-full"}
                     min={editForm.date_pret}
                   />
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-biblio-muted block mb-1">
+                  <label htmlFor="loan-edit-reminder" className="text-xs font-medium text-biblio-muted block mb-1">
                     Date de rappel
                   </label>
                   <input
+                    id="loan-edit-reminder"
                     type="date"
                     value={editForm.date_rappel}
+                    min={editForm.date_pret}
+                    max={editForm.date_retour_prevue}
                     onChange={(e) => setEditForm({ ...editForm, date_rappel: e.target.value })}
                     className={INPUT_CLASS + " w-full"}
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="text-xs font-medium text-biblio-muted block mb-1">
+                  <label htmlFor="loan-edit-notes" className="text-xs font-medium text-biblio-muted block mb-1">
                     Notes
                   </label>
                   <textarea
+                    id="loan-edit-notes"
                     rows={2}
                     value={editForm.notes}
                     onChange={(e) => setEditForm({ ...editForm, notes: e.target.value })}
@@ -820,7 +851,7 @@ export default function Prets() {
             onConfirm={() =>
               doReturn(confirmReturn.pretId)
             }
-            onCancel={() => setConfirmReturn(null)}
+            onCancel={() => !returning && setConfirmReturn(null)}
           />
         )}
       </AnimatePresence>

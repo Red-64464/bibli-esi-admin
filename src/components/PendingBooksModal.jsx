@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertCircle, BookOpen, Camera, ChevronLeft, ChevronRight, Copy, ExternalLink, ImageOff, Loader2, PlusCircle, Search, Trash2, X } from "lucide-react";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
-import { usePermissions } from "../contexts/PermissionsContext";
+import { usePermissions } from "../contexts/usePermissions";
 import ConfirmModal from "./ConfirmModal";
 import Pagination from "./Pagination";
 import { formatShelfLocation } from "../lib/shelfLocation";
@@ -79,6 +79,10 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
         .order("id", { ascending: false })
         .range(from, from + PAGE_SIZE - 1);
       if (!active) return;
+      if (queryError?.code === "PGRST103" && page > 1) {
+        setPage(page - 1);
+        return;
+      }
       if (queryError) {
         setError(queryError.message);
         setLoading(false);
@@ -118,21 +122,28 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
       setPhotoErrorCount(paths.length - photoUrls.size);
       setLoading(false);
     };
-    void load();
+    void load().catch(() => {
+      if (!active) return;
+      setLoading(false);
+      setError("Chargement impossible. Vérifiez la connexion puis réessayez.");
+    });
     return () => { active = false; };
   }, [page, reloadKey]);
 
   const prepareAdd = async (book) => {
-    const { error: updateError } = await supabase
+    const { data: prepared, error: updateError } = await supabase
       .from("bibli_pending_books")
       .update({ status: "researching", updated_at: new Date().toISOString() })
-      .eq("id", book.id);
+      .eq("id", book.id)
+      .eq("status", book.status)
+      .select("id");
     if (updateError) return setError(updateError.message);
+    if (prepared?.[0]?.id !== book.id) return setError("Cette fiche a changé ou vous ne pouvez pas la modifier.");
     onAdd(book);
   };
 
   const deleteBook = async () => {
-    if (!bookToDelete) return;
+    if (!can("livres_supprimer") || !bookToDelete || deletingId) return;
     setDeletingId(bookToDelete.id);
     setError("");
     try {
@@ -143,17 +154,19 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
           .remove(paths);
         if (storageError) throw storageError;
       }
-      const { error: deleteError } = await supabase
+      const { data: deleted, error: deleteError } = await supabase
         .from("bibli_pending_books")
         .delete()
-        .eq("id", bookToDelete.id);
+        .eq("id", bookToDelete.id).select("id");
       if (deleteError) throw deleteError;
+      if (deleted?.[0]?.id !== bookToDelete.id) throw new Error("Fiche absente ou autorisation insuffisante.");
       setBooks((current) => current.filter((book) => book.id !== bookToDelete.id));
       setTotalCount((current) => Math.max(0, current - 1));
       setBookToDelete(null);
       if (page > 1 && books.length === 1) setPage((current) => current - 1);
       else setReloadKey((current) => current + 1);
     } catch (deleteError) {
+      setBookToDelete(null);
       setError(`Suppression impossible : ${deleteError.message}`);
     } finally {
       setDeletingId("");
@@ -189,8 +202,9 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
         fallback.style.opacity = "0";
         document.body.appendChild(fallback);
         fallback.select();
-        if (!document.execCommand("copy")) throw new Error("copy_failed");
-        fallback.remove();
+        try {
+          if (!document.execCommand("copy")) throw new Error("copy_failed");
+        } finally { fallback.remove(); }
       }
       setCopiedIsbn(isbn);
       window.setTimeout(() => setCopiedIsbn((value) => value === isbn ? "" : value), 1800);
@@ -226,7 +240,7 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
         </div>
         <div className="p-4 sm:p-6">
           {loading && <div className="flex justify-center py-10"><Loader2 className="h-7 w-7 animate-spin text-biblio-accent" /></div>}
-          {error && <p className="flex gap-2 rounded-lg bg-biblio-danger/10 p-3 text-sm text-biblio-danger"><AlertCircle className="h-4 w-4 shrink-0" />{error}</p>}
+          {error && <p role="alert" className="flex flex-wrap gap-2 rounded-lg bg-biblio-danger/10 p-3 text-sm text-biblio-danger"><AlertCircle className="h-4 w-4 shrink-0" />{error}<button type="button" className="underline" onClick={retryPhotos}>Réessayer</button></p>}
           {!loading && !error && totalCount > 0 && (
             <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--library-line)] pb-4">
               <p className="text-sm text-biblio-muted"><span className="font-semibold text-biblio-text">{(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, totalCount)}</span> sur {totalCount} livres</p>
@@ -255,7 +269,7 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
                 ))}
               </div>
               <div className="mt-3 flex flex-wrap gap-2">
-                <button onClick={() => prepareAdd(book)} className="flex items-center gap-2 rounded-lg bg-biblio-accent px-3 py-2 text-sm text-white"><PlusCircle className="h-4 w-4" /> Préparer l&apos;ajout</button>
+                {can("livres_modifier") && <button onClick={() => prepareAdd(book)} className="flex items-center gap-2 rounded-lg bg-biblio-accent px-3 py-2 text-sm text-white"><PlusCircle className="h-4 w-4" /> Préparer l&apos;ajout</button>}
                 {can("livres_supprimer") && (
                   <button type="button" onClick={() => setBookToDelete(book)} disabled={deletingId === book.id} className="inline-flex items-center gap-2 rounded-lg bg-biblio-danger/15 px-3 py-2 text-sm text-biblio-danger hover:bg-biblio-danger/25 disabled:opacity-50">
                     <Trash2 className="h-4 w-4" /> Supprimer

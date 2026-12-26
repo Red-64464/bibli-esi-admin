@@ -1,15 +1,15 @@
 import PropTypes from "prop-types";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
-import { useAuth } from "../contexts/AuthContext";
-import { usePermissions } from "../contexts/PermissionsContext";
-import { useTheme } from "../contexts/ThemeContext";
-import { useAdminMotion } from "../contexts/MotionContext";
+import { useAuth } from "../contexts/useAuth";
+import { usePermissions } from "../contexts/usePermissions";
+import { useTheme } from "../contexts/useTheme";
+import { useAdminMotion } from "../contexts/useAdminMotion";
 import { supabase } from "../lib/supabase";
 import { getPretStatut } from "../lib/utils";
-import { applyAccentColor } from "../lib/settings";
+import { readAllRows } from "../lib/readAllRows";
 import { useRealtimeTables } from "../lib/realtime";
 import { backdropMotion, popoverMotion } from "../lib/motion";
 import OfflineSyncStatus from "./OfflineSyncStatus";
@@ -129,63 +129,56 @@ export default function Layout({ children }) {
     : BASE_NAV_GROUPS;
   const closeSidebar = () => setSidebarOpen(false);
 
-  useRealtimeTables(["bibli_settings"], () => {
-    supabase.from("bibli_settings").select("value").eq("key", "accent_color").maybeSingle().then(({ data }) => {
-      if (data?.value) applyAccentColor(data.value);
-    });
-  });
+  const searchEnabled = can("recherche");
+  const showAlerts = can("prets_voir");
+  const bell = useRef(null);
+  const lastRequest = useRef(0);
 
-  useRealtimeTables(["bibli_prets"], async () => {
+  const fetchOverdue = useCallback(async () => {
+    if (!showAlerts || !navigator.onLine || document.hidden) return;
+    const request = ++lastRequest.current;
     try {
-      const { data } = await supabase
-        .from("bibli_prets")
-        .select("id, statut, rendu, date_pret, date_retour_prevue, livres:bibli_livres(titre), etudiants:bibli_etudiants(nom, prenom)")
-        .eq("rendu", false);
-      if (data) {
-        const overdue = data.filter((pret) => getPretStatut(pret) === "en_retard");
-        setOverdueCount(overdue.length);
-        setOverdueList(overdue.slice(0, 5));
-      }
+      const loans = await readAllRows(() => supabase.from("bibli_prets")
+        .select("id,statut,rendu,date_pret,date_retour_prevue,livres:bibli_livres(titre),etudiants:bibli_etudiants(nom,prenom)", { count: "exact" })
+        .eq("rendu", false));
+      if (request !== lastRequest.current) return;
+      const overdue = loans.filter(loan => getPretStatut(loan) === "en_retard")
+        .sort((a,b) => (a.date_retour_prevue || "").localeCompare(b.date_retour_prevue || ""));
+      setOverdueCount(overdue.length);
+      setOverdueList(overdue.slice(0, 5));
     } catch {
-      // Hors ligne, conserver le dernier décompte jusqu’à la prochaine synchronisation.
+      // Conserver le dernier décompte en cas de coupure.
     }
-  });
+  }, [showAlerts]);
 
-  // Appliquer la couleur d'accentuation sauvegardée au démarrage
+  useRealtimeTables(showAlerts ? ["bibli_prets"] : [], fetchOverdue);
   useEffect(() => {
-    supabase
-      .from("bibli_settings")
-      .select("value")
-      .eq("key", "accent_color")
-      .maybeSingle()
-      .then(({ data }) => {
-        if (data?.value) applyAccentColor(data.value);
-      });
-  }, []);
+    if (!showAlerts) return;
+    fetchOverdue();
+    const interval = setInterval(fetchOverdue, 60_000);
+    return () => clearInterval(interval);
+  }, [fetchOverdue, showAlerts]);
 
-  // Charger le nombre de prêts en retard pour la cloche
   useEffect(() => {
-    const fetchOverdue = async () => {
-      try {
-        const { data } = await supabase
-          .from("bibli_prets")
-          .select(
-            "id, statut, rendu, date_pret, date_retour_prevue, livres:bibli_livres(titre), etudiants:bibli_etudiants(nom, prenom)",
-          )
-          .eq("rendu", false);
-        if (data) {
-          const overdue = data.filter((p) => getPretStatut(p) === "en_retard");
-          setOverdueCount(overdue.length);
-          setOverdueList(overdue.slice(0, 5));
-        }
-      } catch {
-        // silencieux
+    const keyDown = event => {
+      if (event.key === "Escape") { setBellOpen(false); setSidebarOpen(false); }
+      if (searchEnabled && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        const input = document.getElementById("global-search-input");
+        if (input) input.focus();
+        else navigate("/recherche");
       }
     };
-    fetchOverdue();
-    const interval = setInterval(fetchOverdue, 60000);
-    return () => clearInterval(interval);
-  }, []);
+    const closeBell = event => {
+      if (!bell.current?.contains(event.target)) setBellOpen(false);
+    };
+    document.addEventListener("keydown", keyDown);
+    document.addEventListener("pointerdown", closeBell);
+    return () => {
+      document.removeEventListener("keydown", keyDown);
+      document.removeEventListener("pointerdown", closeBell);
+    };
+  }, [navigate, searchEnabled]);
 
   const handleSearch = (e) => {
     e.preventDefault();
@@ -208,15 +201,6 @@ export default function Layout({ children }) {
         )}
       </AnimatePresence>
 
-      {/* Fermer dropdown cloche si clic ailleurs */}
-      {bellOpen && (
-        <div
-          className="fixed inset-0 z-30"
-          onClick={() => setBellOpen(false)}
-        />
-      )}
-
-      {/* Sidebar */}
       <aside
         id="navigation-admin"
         className={`
@@ -338,7 +322,7 @@ export default function Layout({ children }) {
           />
 
           {/* Barre de recherche */}
-          <form
+          {searchEnabled && <form role="search"
             onSubmit={handleSearch}
             className="hidden sm:flex flex-1 max-w-xs ml-auto lg:ml-0"
           >
@@ -346,13 +330,14 @@ export default function Layout({ children }) {
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-biblio-muted pointer-events-none" />
               <input
                 type="text"
+                aria-label="Recherche globale"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Recherche globale… (Ctrl+K)"
                 className="w-full pl-9 pr-4 py-2 text-sm bg-white/5 border border-white/10 rounded-lg text-biblio-text placeholder-biblio-muted focus:outline-none focus:ring-2 focus:ring-biblio-accent"
               />
             </div>
-          </form>
+          </form>}
 
           <div className="ml-auto flex items-center gap-2 shrink-0 z-10">
             <OfflineSyncStatus />
@@ -369,7 +354,7 @@ export default function Layout({ children }) {
               )}
             </button>
             {/* Cloche notifications */}
-            <div className="relative">
+            {showAlerts && <div ref={bell} className="relative">
               <button
                 onClick={() => setBellOpen((v) => !v)}
                 className="relative p-2 rounded-lg text-biblio-muted hover:text-biblio-text hover:bg-white/10 transition-colors"
@@ -426,7 +411,7 @@ export default function Layout({ children }) {
                 {overdueCount > 0 && (
                   <div className="px-4 py-2.5 border-t border-white/10">
                     <NavLink
-                      to="/prets"
+                      to="/prets?statut=en_retard"
                       onClick={() => setBellOpen(false)}
                       className="text-xs text-biblio-accent hover:underline"
                     >
@@ -436,7 +421,7 @@ export default function Layout({ children }) {
                 )}
               </m.div>
             )}</AnimatePresence>
-            </div>
+            </div>}
           </div>
         </header>
 

@@ -28,8 +28,8 @@ export const CATEGORIES = [
 export const CREATE_CATEGORY = "__create_category__";
 
 const categoryName = (value = "") => {
-  const name = value.replace(/\s+/g, " ").trim();
-  return /^autres?$/i.test(name) ? "" : name;
+  const name = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  return /^autres?$/i.test(name) || name === CREATE_CATEGORY ? "" : name;
 };
 
 export const getSelectableCategories = (savedCategories = []) => {
@@ -58,6 +58,18 @@ export const resolveCategorySelection = (selection, customCategory = "") =>
 export const normalizeCategory = (raw) => {
   if (!raw || !raw.trim()) return "";
   const lower = raw.toLowerCase();
+
+  // Les réseaux de neurones doivent être distingués des réseaux informatiques.
+  if (
+    lower.includes("artificial intelligence") ||
+    lower.includes("intelligence artificielle") ||
+    lower.includes("machine learning") ||
+    lower.includes("apprentissage automatique") ||
+    lower.includes("deep learning") ||
+    lower.includes("neural network") ||
+    /r[eé]seaux? de neurone/.test(lower)
+  )
+    return "Intelligence artificielle";
 
   if (
     lower.includes("network") ||
@@ -107,17 +119,6 @@ export const normalizeCategory = (raw) => {
     lower.includes("unix")
   )
     return "Systèmes d'exploitation";
-
-  if (
-    lower.includes("artificial intelligence") ||
-    lower.includes("intelligence artificielle") ||
-    lower.includes("machine learning") ||
-    lower.includes("apprentissage automatique") ||
-    lower.includes("deep learning") ||
-    lower.includes("neural network") ||
-    lower.includes("réseau de neurone")
-  )
-    return "Intelligence artificielle";
 
   if (
     lower.includes("web") ||

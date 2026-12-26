@@ -3,9 +3,7 @@ import { loanType } from "../lib/catalogPropTypes";
 import { Eye, Pencil, RotateCcw, Printer } from "lucide-react";
 import { getPretStatut, joursRetard, formatDate } from "../lib/utils";
 import { printFichePret } from "../lib/print";
-
-// Re-export pour la compatibilité avec les imports existants
-export { getPretStatut };
+import { usePermissions } from "../contexts/usePermissions";
 
 function StatusBadge({ statut, pret }) {
   const jours = joursRetard(pret);
@@ -42,6 +40,7 @@ function StatusBadge({ statut, pret }) {
 
 /** Carte mobile pour un prêt — visible uniquement sur petits écrans */
 export function PretCard({ pret, onReturn, onEdit, onView }) {
+  const { can } = usePermissions();
   const statut = getPretStatut(pret);
   const isRetourne = statut === "retourné";
   const isRetard = statut === "en_retard";
@@ -65,7 +64,7 @@ export function PretCard({ pret, onReturn, onEdit, onView }) {
       {/* Infos */}
       <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-biblio-muted">
         <div>
-          <span className="block text-biblio-muted/60">Étudiant</span>
+          <span className="block text-biblio-muted">Étudiant</span>
           <span className="text-biblio-text">
             {etudiant
               ? `${etudiant.prenom} ${etudiant.nom}`
@@ -73,18 +72,18 @@ export function PretCard({ pret, onReturn, onEdit, onView }) {
           </span>
         </div>
         <div>
-          <span className="block text-biblio-muted/60">Date prêt</span>
+          <span className="block text-biblio-muted">Date prêt</span>
           <span className="text-biblio-text">{formatDate(pret.date_pret)}</span>
         </div>
         <div>
-          <span className="block text-biblio-muted/60">Retour prévu</span>
+          <span className="block text-biblio-muted">Retour prévu</span>
           <span className="text-biblio-text">
             {formatDate(pret.date_retour_prevue)}
           </span>
         </div>
         {pret.notes && (
           <div className="col-span-2">
-            <span className="block text-biblio-muted/60">Notes</span>
+            <span className="block text-biblio-muted">Notes</span>
             <span className="text-biblio-text">{pret.notes}</span>
           </div>
         )}
@@ -94,14 +93,14 @@ export function PretCard({ pret, onReturn, onEdit, onView }) {
         <button onClick={() => onView(pret)} title="Visualiser le prêt" className="flex items-center justify-center rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-biblio-text transition-colors hover:bg-white/20" aria-label="Visualiser le prêt">
           <Eye className="h-3.5 w-3.5" />
         </button>
-        <button
+        {can("prets_retourner") && <button
           onClick={() => onEdit(pret)}
           className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg transition-colors"
         >
           <Pencil className="w-3.5 h-3.5" />
           Modifier
-        </button>
-        {!isRetourne && (
+        </button>}
+        {!isRetourne && can("prets_retourner") && (
           <button
             onClick={() => onReturn(pret.id, pret.livre_id)}
             className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg transition-colors"
@@ -117,6 +116,7 @@ export function PretCard({ pret, onReturn, onEdit, onView }) {
 
 /** Ligne de tableau desktop */
 export default function PretRow({ pret, onReturn, onEdit, onView }) {
+  const { can } = usePermissions();
   const statut = getPretStatut(pret);
   const isRetard = statut === "en_retard";
   const isRetourne = statut === "retourné";
@@ -150,7 +150,7 @@ export default function PretRow({ pret, onReturn, onEdit, onView }) {
             <Eye className="h-3.5 w-3.5" />
             Visualiser
           </button>
-          {!isRetourne && (
+          {!isRetourne && can("prets_retourner") && (
             <button
               onClick={() => onReturn(pret.id, pret.livre_id)}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg transition-colors"
@@ -159,13 +159,13 @@ export default function PretRow({ pret, onReturn, onEdit, onView }) {
               Retourner
             </button>
           )}
-          <button
+          {can("prets_retourner") && <button
             onClick={() => onEdit(pret)}
             className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-text hover:bg-white/10 transition-colors"
             title="Modifier"
           >
             <Pencil className="w-3.5 h-3.5" />
-          </button>
+          </button>}
           <button
             onClick={() => printFichePret(pret)}
             className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-text hover:bg-white/10 transition-colors"

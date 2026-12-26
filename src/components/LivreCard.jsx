@@ -1,6 +1,6 @@
 import PropTypes from "prop-types";
 import { bookType } from "../lib/catalogPropTypes";
-import { Trash2, Pencil, History, QrCode, Copy, Plus, BookOpen } from "lucide-react";
+import { Trash2, Pencil, History, QrCode, Copy, Plus } from "lucide-react";
 import { formatShelfLocation } from "../lib/shelfLocation";
 
 const STATUT_STYLE = {
@@ -44,6 +44,8 @@ export default function LivreCard({
         {livre.couverture_url ? (
           <img
             src={livre.couverture_url}
+            loading="lazy"
+            decoding="async"
             alt={livre.titre}
             className="h-full w-full object-contain p-2"
           />
@@ -76,14 +78,9 @@ export default function LivreCard({
           <p className="text-xs text-biblio-muted">📍 {formatShelfLocation(livre.emplacement)}</p>
         )}
         <p className="text-xs text-biblio-muted">Quantité : {livre.nb_exemplaires || 1}</p>
-        {livre.nb_pages && (
-          <p className="flex items-center gap-1 text-xs text-biblio-muted">
-            <BookOpen className="w-3.5 h-3.5" /> {livre.nb_pages} pages
-          </p>
-        )}
 
         {/* Badge statut + actions icônes */}
-        <div className="mt-auto pt-3 flex items-center justify-between gap-1">
+        <div className="mt-auto pt-3 flex flex-wrap items-center justify-between gap-1">
           <span
             className={`text-xs font-medium px-2.5 py-1 rounded-full ${badgeClass}`}
           >
@@ -113,7 +110,7 @@ export default function LivreCard({
               <button
                 onClick={() => onDuplicate(livre)}
                 className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-text hover:bg-white/10 transition-colors"
-                title="Dupliquer"
+                title="Ajouter un exemplaire"
               >
                 <Copy className="w-3.5 h-3.5" />
               </button>
@@ -127,13 +124,13 @@ export default function LivreCard({
                 <Pencil className="w-3.5 h-3.5" />
               </button>
             )}
-            <button
+            {onDelete && <button
               onClick={() => onDelete(livre.id)}
               className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-danger hover:bg-biblio-danger/10 transition-colors"
               title="Supprimer"
             >
               <Trash2 className="w-3.5 h-3.5" />
-            </button>
+            </button>}
           </div>
         </div>
 

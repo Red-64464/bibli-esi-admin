@@ -1,7 +1,7 @@
 import PropTypes from "prop-types";
-import { createContext, useContext, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
+import { ThemeContext } from "./useTheme";
 
-const ThemeContext = createContext(null);
 const STORAGE_KEY = "biblio_theme";
 
 export function ThemeProvider({ children }) {
@@ -22,7 +22,7 @@ export function ThemeProvider({ children }) {
       root.classList.add("dark");
       root.classList.remove("light");
     }
-    localStorage.setItem(STORAGE_KEY, theme);
+    try { localStorage.setItem(STORAGE_KEY, theme); } catch { /* Mode privé, thème conservé en mémoire. */ }
   }, [theme]);
 
   const toggleTheme = () => setTheme((t) => (t === "dark" ? "light" : "dark"));
@@ -33,8 +33,6 @@ export function ThemeProvider({ children }) {
     </ThemeContext.Provider>
   );
 }
-
-export const useTheme = () => useContext(ThemeContext);
 
 if (import.meta.env.DEV) {
   ThemeProvider.propTypes = { children: PropTypes.node.isRequired };

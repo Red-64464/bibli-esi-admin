@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Navigate } from "react-router-dom";
-import { useAuth } from "../contexts/AuthContext";
-import { useTheme } from "../contexts/ThemeContext";
+import { useAuth } from "../contexts/useAuth";
+import { useTheme } from "../contexts/useTheme";
 import { Loader2, LogIn, Eye, EyeOff } from "lucide-react";
 
 export default function Login() {
@@ -18,6 +18,7 @@ export default function Login() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (loading || session === undefined) return;
     setLoading(true);
     setError("");
     try {
@@ -86,7 +87,7 @@ export default function Login() {
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-biblio-muted hover:text-biblio-text transition-colors"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 grid place-items-center h-10 w-10 text-biblio-muted hover:text-biblio-text transition-colors"
                   aria-label={showPassword ? "Masquer le mot de passe" : "Afficher le mot de passe"}
                 >
                   {showPassword ? (
@@ -106,7 +107,7 @@ export default function Login() {
 
             <button
               type="submit"
-              disabled={loading || !identifier.trim() || !password}
+              disabled={loading || session === undefined || !identifier.trim() || !password}
               className="w-full py-3 bg-biblio-accent hover:bg-biblio-accent-hover disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg font-semibold transition-colors flex items-center justify-center gap-2 mt-2"
             >
               {loading ? (
@@ -114,7 +115,7 @@ export default function Login() {
               ) : (
                 <LogIn className="w-5 h-5" />
               )}
-              {loading ? "Connexion..." : "Se connecter"}
+              {loading || session === undefined ? "Connexion…" : "Se connecter"}
             </button>
           </form>
 

@@ -1,3 +1,5 @@
+import { libraryDay } from "./circulation.js";
+import { formatDate } from "./utils.js";
 import { supabase } from "./supabase";
 
 export function normalizeNotificationRecipient(value) {
@@ -24,8 +26,8 @@ export async function sendEmail({
 
   let joursRetard = 0;
   if (templateType === "reminder" && dateRetour) {
-    const diff = Date.now() - new Date(dateRetour).getTime();
-    joursRetard = Math.max(1, Math.floor(diff / (1000 * 60 * 60 * 24)));
+    const diff = Date.parse(libraryDay()) - Date.parse(libraryDay(dateRetour));
+    joursRetard = Math.max(0, diff / 86_400_000);
   }
 
   const { data, error } = await supabase.functions.invoke("send-email", {
@@ -66,8 +68,8 @@ export function buildLoanConfirmationEmail({
   datePret,
   dateRetour,
 }) {
-  const dueDateStr = dateRetour ? new Date(dateRetour).toLocaleDateString("fr-FR") : "—";
-  const pretDateStr = datePret ? new Date(datePret).toLocaleDateString("fr-FR") : "—";
+  const dueDateStr = formatDate(dateRetour);
+  const pretDateStr = formatDate(datePret);
   return {
     subject: `Confirmation de prêt : ${titre}`,
     text: `Bonjour ${prenom} ${nom},\n\nVotre emprunt a bien été enregistré.\n\nLivre : ${titre}\nDate du prêt : ${pretDateStr}\nRetour prévu : ${dueDateStr}\n\nMerci de retourner le livre avant cette date.\n\nCordialement,\nLa Bibliothèque ESI`,
@@ -79,8 +81,17 @@ export function buildLoanConfirmationEmail({
 
 /** Construit les données pour un email de retard (livre non rendu après la date prévue) */
 export function buildReminderEmail({ prenom, nom, titre, dateRetour }) {
-  const dueDateStr = dateRetour ? new Date(dateRetour).toLocaleDateString("fr-FR") : "—";
+  const dueDateStr = formatDate(dateRetour);
+  const isOverdue = !!dateRetour && libraryDay(dateRetour) < libraryDay();
+  if (!isOverdue) {
+    return {
+      subject: "Rappel de retour : " + titre,
+      text: `Bonjour ${prenom} ${nom},\n\nLe retour du livre « ${titre} » est prévu le ${dueDateStr}. Merci de le rapporter à temps.\n\nLa Bibliothèque ESI`,
+      titre, dateRetour, templateType: "reminder", isOverdue,
+    };
+  }
   return {
+    isOverdue,
     subject: `⚠️ Retard de retour : ${titre}`,
     text: `Bonjour ${prenom} ${nom},\n\nLe livre "${titre}" aurait dû être retourné le ${dueDateStr}.\n\nMerci de le retourner dès que possible.\n\nCordialement,\nLa Bibliothèque ESI`,
     titre,
