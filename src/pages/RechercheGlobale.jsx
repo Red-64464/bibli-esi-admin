@@ -1,3 +1,4 @@
+import { formatShelfLocation } from "../lib/shelfLocation";
 import { usePermissions } from "../contexts/usePermissions";
 import PropTypes from "prop-types";
 import { useState, useEffect, useCallback, useRef } from "react";
@@ -114,7 +115,8 @@ export default function RechercheGlobale() {
         <>
           {totalResults === 0 ? (
             <div className="text-center py-12 text-biblio-muted">
-              Aucun résultat pour &laquo; {debouncedQuery} &raquo;
+              Aucun résultat pour &laquo; {initialQ} &raquo;
+                {Object.values(results).some(rows => rows.length === 10) && " · 10 résultats maximum par section"}
             </div>
           ) : (
             <div className="space-y-6">
@@ -142,6 +144,7 @@ export default function RechercheGlobale() {
                         </p>
                         <p className="text-xs text-biblio-muted">
                           {l.auteur || "Auteur inconnu"} {l.isbn && "· ISBN " + l.isbn}
+                          {l.emplacement && " · " + formatShelfLocation(l.emplacement)}
                         </p>
                       </div>
                       <span
@@ -200,7 +203,7 @@ export default function RechercheGlobale() {
                     return (
                       <Link
                         key={p.id}
-                        to={`/prets?statut=tous&q=${encodeURIComponent(p.livres?.titre || "")}`}
+                        to={`/prets?statut=tous&q=${encodeURIComponent(p.livres?.isbn || p.livres?.titre || "")}`}
                         className="flex items-center justify-between px-4 py-3 hover:bg-white/5 transition-colors"
                       >
                         <div className="min-w-0">

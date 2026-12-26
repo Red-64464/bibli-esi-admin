@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
 import { usePermissions } from "../contexts/usePermissions";
 import { readAllRows } from "../lib/readAllRows";
+import { bookOptionLabel, createBookMatcher } from "../lib/loanBooks";
 import { getSettings } from "../lib/settings";
 import { libraryDay, loanDates, updateLoanDates } from "../lib/circulation";
 import { supabase } from "../lib/supabase";
@@ -110,7 +111,7 @@ export default function Prets() {
         readAllRows(() => supabase.from("bibli_prets")
           .select("*, livres:bibli_livres(titre, isbn, auteur, editeur, annee, categorie, couverture_url, langue, emplacement), etudiants:bibli_etudiants(nom, prenom, email, numero_etudiant)", { count: "exact" })),
         readAllRows(() => supabase.from("bibli_livres")
-          .select("id, titre, isbn", { count: "exact" }).eq("disponible", true)),
+          .select("id, titre, isbn, emplacement", { count: "exact" }).eq("disponible", true)),
         readAllRows(() => supabase.from("bibli_etudiants")
           .select("id, nom, prenom, email, numero_etudiant", { count: "exact" })),
         getSettings(),
@@ -342,6 +343,8 @@ export default function Prets() {
     }
   };
 
+  const q = search.trim().toLowerCase();
+  const matchesBook = createBookMatcher(q);
   const pretsFiltres = prets.filter((p) => {
     const s = getPretStatut(p);
     // Filtre par statut
@@ -349,10 +352,8 @@ export default function Prets() {
     if (filtre === "en_retard" && s !== "en_retard") return false;
     if (filtre === "historique" && s !== "retourné") return false;
     // Filtre par recherche
-    if (search) {
-      const q = search.trim().toLowerCase();
-      const book = p.livres ?? p.bibli_livres;
-      const livreMatch = [book?.titre, book?.isbn].some(value => value?.toLowerCase().includes(q));
+    if (q) {
+      const livreMatch = matchesBook(p.livres ?? p.bibli_livres);
       const etudiant = p.etudiants ?? p.bibli_etudiants;
       const etudMatch = etudiant
         ? `${etudiant.prenom} ${etudiant.nom} ${etudiant.email || ""} ${etudiant.numero_etudiant || ""}`.toLowerCase().includes(q)
@@ -375,6 +376,7 @@ export default function Prets() {
           id: editPret.livre_id,
           titre: (editPret.livres ?? editPret.bibli_livres)?.titre || "Livre actuel",
           isbn: (editPret.livres ?? editPret.bibli_livres)?.isbn || "",
+          emplacement: (editPret.livres ?? editPret.bibli_livres)?.emplacement,
         },
         ...livres,
       ]
@@ -440,7 +442,7 @@ export default function Prets() {
                 <option value="">-- Choisir un livre --</option>
                 {livres.map((l) => (
                   <option key={l.id} value={l.id}>
-                    {l.titre}{l.isbn ? ` · ${l.isbn}` : ""}
+                    {bookOptionLabel(l)}
                   </option>
                 ))}
               </select>
@@ -578,7 +580,7 @@ export default function Prets() {
           aria-label="Rechercher un prêt"
           value={searchInput}
           onChange={(e) => setSearchInput(e.target.value)}
-          placeholder="Rechercher par livre ou étudiant…"
+          placeholder="Livre, ISBN, étagère ou étudiant…"
           className={INPUT_CLASS + " w-full pl-10"}
         />
       </div>
@@ -717,7 +719,7 @@ export default function Prets() {
                     <option value="">-- Choisir un livre --</option>
                     {editBookOptions.map((livre) => (
                       <option key={livre.id} value={livre.id}>
-                        {livre.titre}{livre.isbn ? ` · ${livre.isbn}` : ""}
+                        {bookOptionLabel(livre)}
                       </option>
                     ))}
                   </select>

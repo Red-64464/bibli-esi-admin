@@ -9,7 +9,7 @@ const optionalTrimmed = z.preprocess(
 // Même contrôle pour la caméra, la saisie manuelle, les photos et le CSV.
 // Les codes à 10 chiffres et leur équivalent à 13 chiffres désignent la même édition.
 export function normalizeISBN(value) {
-  const code = String(value ?? "").replace(/[-\s]/g, "").toUpperCase();
+  const code = String(value ?? "").replace(/[\p{Pd}\s]/gu, "").toUpperCase();
   const isShort = /^\d{9}[\dX]$/.test(code);
   if (isShort) {
     const sum = [...code].reduce((n, c, i) => n + (c === "X" ? 10 : Number(c)) * (10 - i), 0);

@@ -49,7 +49,7 @@ import { printLabels } from "../lib/print";
 import { compressImage, imageExtension, validateImageFile } from "../lib/images";
 import { usePermissions } from "../contexts/usePermissions";
 import { readAllRows } from "../lib/readAllRows";
-import { formatShelfLocation } from "../lib/shelfLocation";
+import { formatShelfLocation, shelfCode } from "../lib/shelfLocation";
 import { bookSchema, externalBookSchema, parseOrMessage, isbnVariants, normalizeISBN } from "../lib/validation";
 import { enqueueOfflineAction, shouldQueueWriteError } from "../lib/offlineQueue";
 
@@ -424,6 +424,8 @@ export default function Livres() {
         const pattern = JSON.stringify(`%${match}%`);
         const conditions = ["titre", "auteur", "isbn", "categorie"].map(field => `${field}.ilike.${pattern}`);
         for (const isbn of isbnVariants(recherche)) conditions.push(`isbn.eq.${isbn}`);
+        const shelf = shelfCode(recherche);
+        if (shelf) conditions.push("emplacement.eq." + shelf);
         query = query.or(conditions.join(","));
       }
 
@@ -1080,7 +1082,9 @@ export default function Livres() {
             Gestion des livres
           </h1>
           <p className="text-biblio-muted mt-1">
-            {totalCount} livre{totalCount !== 1 ? "s" : ""} dans le catalogue
+            {totalCount} livre{totalCount !== 1 ? "s" : ""}{" "}
+            {recherche.trim() || filtreStatut !== "tous" || filtreCategorie || activeShelf
+              ? "dans cette sélection" : "dans le catalogue"}
           </p>
         </div>
         <div className="grid w-full max-w-2xl grid-cols-2 justify-center gap-3 sm:flex sm:flex-wrap sm:items-center sm:justify-center">

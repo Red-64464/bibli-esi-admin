@@ -2,6 +2,7 @@ import { AnimatePresence } from "motion/react";
 import { useState, useEffect, useRef } from "react";
 import { usePermissions } from "../contexts/usePermissions";
 import { readAllRows } from "../lib/readAllRows";
+import { bookOptionLabel } from "../lib/loanBooks";
 import { getSettings } from "../lib/settings";
 import { libraryDay, loanDates } from "../lib/circulation";
 import { supabase } from "../lib/supabase";
@@ -70,7 +71,7 @@ export default function Reservations() {
       const [bookings, books, students] = await Promise.all([
         readAllRows(() => supabase.from("bibli_reservations")
           .select("*, livres:bibli_livres(titre, isbn, disponible), etudiants:bibli_etudiants(nom, prenom)", { count: "exact" })),
-        readAllRows(() => supabase.from("bibli_livres").select("id, titre, isbn, disponible", { count: "exact" })),
+        readAllRows(() => supabase.from("bibli_livres").select("id, titre, isbn, emplacement, disponible", { count: "exact" })),
         readAllRows(() => supabase.from("bibli_etudiants").select("id, nom, prenom, numero_etudiant", { count: "exact" })),
       ]);
       if (request !== lastRequest.current) return;
@@ -228,7 +229,7 @@ export default function Reservations() {
                 <option value="">-- Choisir un livre --</option>
                 {livres.map((l) => (
                   <option key={l.id} value={l.id}>
-                    {l.titre} {l.isbn ? `(${l.isbn})` : ""} {!l.disponible ? "(non disponible)" : ""}
+                    {bookOptionLabel(l)}{!l.disponible ? " (non disponible)" : ""}
                   </option>
                 ))}
               </select>
