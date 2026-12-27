@@ -1,13 +1,14 @@
 import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
-import { Children, cloneElement, isValidElement, useId, useState, useEffect, useRef } from "react";
+import { Children, cloneElement, isValidElement, useId, useState, useEffect, useRef, useCallback } from "react";
 import {
-  getSettings,
+  getStoredSettings,
   saveSettings,
   SETTING_DEFAULTS,
   DEFAULT_HOURS,
 } from "../lib/settings";
 import { logActivity } from "../lib/activityLog";
+import { pinnedClient, sameDraftSession } from "../lib/draftSession";
 import { useRealtimeTables } from "../lib/realtime";
 import { useAuth } from "../contexts/useAuth";
 import { sendNotificationTest } from "../lib/email";
@@ -111,6 +112,13 @@ const JOURS = [
   { key: "dimanche", label: "Dimanche" },
 ];
 
+function validLogo(value, preview = false) {
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || (preview && url.origin === window.location.origin)) && !url.username && !url.password && value.length <= 2048;
+  } catch { return false; }
+}
+
 function parseHours(value) {
   try {
     const data = JSON.parse(value);
@@ -127,7 +135,18 @@ function parseHours(value) {
 
 export default function Parametres() {
   const { session } = useAuth();
+  return session?.role === "super_admin"
+    ? <SettingsEditor key={session.generation} />
+    : <p role="status">Tu n’as pas accès aux paramètres.</p>;
+}
+
+function SettingsEditor() {
+  const { session } = useAuth();
   const originalFormRef = useRef(null);
+  const writing = useRef(false);
+  const savedTimer = useRef(null);
+  const [confirmedClosed, setConfirmedClosed] = useState(false);
+  const [needsReload, setNeedsReload] = useState(false);
   const [form, setForm] = useState(null);
   const [hours, setHours] = useState(null); // parsed library_hours
   const [loading, setLoading] = useState(true);
@@ -146,23 +165,37 @@ export default function Parametres() {
   editing.current = dirty || saving;
   const [customHours, setCustomHours] = useState({ debut: "08:00", fin: "10:00" });
   const revision = useRef(0);
-  const readSettings = async () => {
-    if (editing.current) return;
+  const showStored = useCallback((stored) => {
+    const next = { ...SETTING_DEFAULTS, ...stored };
+    originalFormRef.current = stored;
+    setForm(next);
+    setConfirmedClosed(next.library_is_closed === "true");
+    setHours(parseHours(next.library_hours));
+    setDirty(false);
+    setNeedsReload(false);
+    setError("");
+  }, []);
+
+  const readSettings = useCallback(async () => {
+    if (editing.current || writing.current) return;
     const request = ++revision.current;
     try {
-      const next = await getSettings();
-      if (request !== revision.current || editing.current) return;
-      setForm(next);
-      originalFormRef.current = { ...next };
-      setError("");
-      setHours(parseHours(next.library_hours));
-    } catch (e) {
-      if (request === revision.current) setError("Impossible de charger les paramètres. " + e.message);
+      const stored = await getStoredSettings();
+      if (request === revision.current && !editing.current && !writing.current) showStored(stored);
+    } catch {
+      if (request === revision.current) setError("Impossible de charger les paramètres.");
     } finally {
       if (request === revision.current) setLoading(false);
     }
-  };
-  useEffect(() => { readSettings(); }, []);
+  }, [showStored]);
+  useEffect(() => {
+    readSettings();
+    const invalidate = () => {
+      revision.current++;
+      clearTimeout(savedTimer.current);
+    };
+    return invalidate;
+  }, [readSettings]);
   useRealtimeTables(["bibli_settings"], readSettings);
 
   const set = (key, value) => {
@@ -213,6 +246,7 @@ export default function Parametres() {
 
   const validateSettings = () => {
     if (!form.library_name?.trim()) return "Le nom de la bibliothèque est obligatoire.";
+    if (form.library_logo_url && !validLogo(form.library_logo_url)) return "Utilisez une adresse HTTPS valide pour le logo.";
     const email = form.library_email?.trim();
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return "L'adresse e-mail de la bibliothèque n'est pas valide.";
@@ -238,80 +272,86 @@ export default function Parametres() {
     return "";
   };
 
-  const handleSave = async (e) => {
-    e.preventDefault();
-    if (saving) return;
-    try {
-      setSaving(true);
-      setSaved(false);
-      setError("");
+  const persist = async (reset = false) => {
+    if (writing.current || needsReload || !originalFormRef.current) return;
+    const identity = { ownerId: session.id, generation: session.generation };
+    const previous = originalFormRef.current;
+    const original = { ...SETTING_DEFAULTS, ...previous };
+    const changes = {};
+    if (reset) Object.assign(changes, SETTING_DEFAULTS);
+    else {
       const validationError = validateSettings();
-      if (validationError) {
-        setError(validationError);
-        return;
+      if (validationError) return setError(validationError);
+      for (const key of Object.keys(SETTING_DEFAULTS)) {
+        if (key === "library_hours") {
+          if (JSON.stringify(hours) !== JSON.stringify(parseHours(original[key]))) changes[key] = JSON.stringify(hours);
+        } else if (form[key] !== original[key]) {
+          changes[key] = ["default_loan_days", "max_books_per_student", "reminder_days_before"].includes(key)
+            ? String(Number(form[key])) : form[key];
+        }
       }
-      const payload = {
-        ...form,
-        library_hours: JSON.stringify(hours),
-      };
-      // Construire une description détaillée des changements
-      const orig = originalFormRef.current || {};
-      const changed = Object.keys(SETTING_DEFAULTS).filter((key) => {
-        if (key === "library_hours")
-          return JSON.stringify(hours) !== JSON.stringify(parseHours(orig.library_hours));
-        return (form[key] ?? "") !== (orig[key] ?? "");
-      });
-      await saveSettings(Object.fromEntries(changed.map(key => [key, payload[key]])));
-      let description = "Paramètres de la bibliothèque mis à jour";
-      if (changed.length > 0) {
-        // Les valeurs libres (e-mail, URL, message) ne doivent pas entrer dans le journal.
-        const details = changed.map((k) => SETTINGS_LABELS[k] || k);
-        description = `Paramètres modifiés — ${details.join(" | ")}`;
-      }
-      const latest = await getSettings().catch(() => payload);
-      originalFormRef.current = { ...latest };
-      setForm(latest);
-      setHours(parseHours(latest.library_hours));
-      setDirty(false);
-
-      await logActivity({
-        action_type: "settings_modifie",
-        description,
-        user_info: session?.username || "",
-      });
-      setSaved(true);
-      setTimeout(() => setSaved(false), 3000);
-    } catch (err) {
-      setError("Erreur lors de la sauvegarde : " + (err?.message || "erreur inconnue"));
-    } finally {
-      setSaving(false);
     }
-  };
-
-  const handleReset = async () => {
+    const keys = Object.keys(changes);
+    const request = ++revision.current;
+    const current = () => revision.current === request && sameDraftSession(identity);
+    writing.current = true;
+    setSaving(true);
+    setSaved(false);
+    setError("");
     try {
-      setSaving(true);
-      setSaved(false);
-      setError("");
-      await saveSettings(SETTING_DEFAULTS);
-      setForm({ ...SETTING_DEFAULTS });
-      setHours({ ...DEFAULT_HOURS });
-      originalFormRef.current = { ...SETTING_DEFAULTS };
-      setDirty(false);
-      await logActivity({
-        action_type: "settings_modifie",
-        description: "Paramètres réinitialisés aux valeurs par défaut",
-        user_info: session?.username || "",
-      });
-      setSaved(true);
-      setTimeout(() => setSaved(false), 3000);
-    } catch (err) {
-      setError("Erreur lors de la réinitialisation : " + err.message);
+      const client = await saveSettings(changes, previous, identity);
+      if (!current()) return;
+      const latest = await getStoredSettings(client).catch(() => null);
+      if (!current()) return;
+      showStored(latest ?? { ...previous, ...changes });
+      if (keys.length) {
+        const labels = keys.map(key => SETTINGS_LABELS[key]).join(" | ");
+        await logActivity({
+          action_type: "settings_modifie",
+          description: reset ? "Paramètres réinitialisés aux valeurs par défaut" : "Paramètres modifiés — " + labels,
+          user_info: session.username || "",
+        }, client);
+        if (!current()) return;
+      }
+      if (!latest) {
+        setError("Enregistrement effectué. Rechargez les paramètres pour vérifier la dernière version.");
+        setNeedsReload(true);
+      } else if (keys.some(key => latest[key] !== changes[key])) {
+        setError("Paramètres modifiés ailleurs après l’enregistrement. La dernière version est affichée.");
+      } else {
+        setSaved(true);
+        clearTimeout(savedTimer.current);
+        savedTimer.current = setTimeout(() => setSaved(false), 3000);
+      }
+    } catch (problem) {
+      if (!current()) return;
+      // Une coupure peut survenir après la transaction. Aucune relance automatique.
+      const latest = await pinnedClient(identity).then(getStoredSettings).catch(() => null);
+      if (!current()) return;
+      if (latest) setConfirmedClosed(latest.library_is_closed === "true");
+      if (latest && keys.length && keys.every(key => latest[key] === changes[key])) {
+        showStored(latest);
+        setError("Les valeurs souhaitées sont déjà enregistrées. Aucun nouvel envoi nécessaire.");
+      } else if (problem?.code === "PT409" || !latest || keys.some(key => latest[key] !== previous[key])) {
+        setNeedsReload(true);
+        setError(latest ? "Les paramètres ont changé ailleurs. Aucune modification concurrente n’a été écrasée."
+          : "Enregistrement non confirmé. La dernière version est indisponible.");
+      } else {
+        setError(reset ? "Erreur lors de la réinitialisation. Vérifiez vos droits."
+          : "Erreur lors de la sauvegarde. Vérifiez les valeurs et vos droits avant de réessayer.");
+      }
     } finally {
+      writing.current = false;
       setSaving(false);
       setShowConfirmReset(false);
     }
   };
+
+  const handleSave = (event) => {
+    event.preventDefault();
+    void persist();
+  };
+  const handleReset = () => persist(true);
 
   const handleTestNotifications = async () => {
     if (testing.current || testingNotifications) return;
@@ -365,12 +405,12 @@ export default function Parametres() {
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
           <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 ${
-            form.library_is_closed === "true"
+            confirmedClosed
               ? "bg-biblio-danger/10 text-biblio-danger"
               : "bg-biblio-success/10 text-biblio-success"
           }`}>
             <span className="h-1.5 w-1.5 rounded-full bg-current" />
-            {form.library_is_closed === "true" ? "Fermeture exceptionnelle active" : "Ouverture selon les horaires"}
+            {confirmedClosed ? "Fermeture exceptionnelle active" : "Ouverture selon les horaires"}
           </span>
           {dirty && (
             <span className="inline-flex items-center gap-1.5 text-biblio-warning">
@@ -379,13 +419,6 @@ export default function Parametres() {
           )}
         </div>
       </div>
-
-      {error && (
-        <div className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          {error}
-        </div>
-      )}
 
       {/* Section : Identité */}
       <Section icon={Library} title="Identité">
@@ -410,8 +443,10 @@ export default function Parametres() {
             placeholder="https://example.com/logo.png"
             className={INPUT_CLASS}
           />
-          {form.library_logo_url && (
+          {validLogo(form.library_logo_url, true) && (
             <img
+              key={form.library_logo_url}
+              referrerPolicy="no-referrer"
               src={form.library_logo_url}
               alt="Aperçu logo"
               className="mt-2 h-12 object-contain rounded border border-white/10"
@@ -696,11 +731,22 @@ export default function Parametres() {
         </div>
       </Section>
 
+      {error && (
+        <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm">
+          <p className="flex items-center gap-2"><AlertTriangle className="w-4 h-4 shrink-0" />{error}</p>
+          {needsReload && (
+            <button type="button" className="mt-2 min-h-11 underline" onClick={() => window.location.reload()}>
+              Recharger les paramètres et abandonner le brouillon
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Actions */}
       <div className="flex items-center gap-3 flex-wrap">
         <button
           type="submit"
-          disabled={saving}
+          disabled={saving || needsReload}
           className="flex items-center gap-2 px-6 py-2.5 bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg font-medium transition-colors disabled:opacity-60"
         >
           {saving ? (
@@ -713,7 +759,7 @@ export default function Parametres() {
         <button
           type="button"
           onClick={() => setShowConfirmReset(true)}
-          disabled={saving}
+          disabled={saving || needsReload}
           className="flex items-center gap-2 px-4 py-2.5 bg-white/5 hover:bg-white/10 text-biblio-muted hover:text-biblio-text rounded-lg font-medium transition-colors text-sm disabled:opacity-60"
         >
           <RotateCcw className="w-4 h-4" />

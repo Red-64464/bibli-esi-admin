@@ -188,8 +188,8 @@ function ImageUploadZone({
   );
 }
 
-async function findExistingBook(book, excludeId) {
-  let query = supabase.from("bibli_livres").select("id, titre, auteur, isbn, emplacement, nb_exemplaires, couverture_url, editeur, annee");
+async function findExistingBook(book, excludeId, client = supabase) {
+  let query = client.from("bibli_livres").select("id, titre, auteur, isbn, emplacement, nb_exemplaires, couverture_url, editeur, annee");
   if (excludeId) query = query.neq("id", excludeId);
   if (book.isbn) {
     const { data, error } = await query.in("isbn", isbnVariants(book.isbn)).limit(1);
@@ -266,6 +266,11 @@ export default function Livres() {
   const [editForm, setEditForm] = useState({});
   const [editLoading, setEditLoading] = useState(false);
   const [editImageFile, setEditImageFile] = useState(null);
+  // Une seule reprise en mémoire. L'objet déposé peut déjà être utilisé en ligne.
+  const [uploadedCover, setUploadedCover] = useState(null);
+  const recoverable = uploadedCover && uploadedCover.bookId === editLivre?.id
+    && uploadedCover.generation === session?.generation && uploadedCover.url !== editLivre.couverture_url
+    ? uploadedCover : null;
   const [editImagePreview, setEditImagePreview] = useState(null);
   const [editImagePreviewError, setEditImagePreviewError] = useState(false);
   const previewUrl = useDebounce(editForm.couverture_url, 350);
@@ -528,16 +533,22 @@ export default function Livres() {
 
   useEffect(() => { void fetchPendingCount(); }, [fetchPendingCount]);
 
-  const uploadCover = async (file) => {
+  const uploadCover = async (file, client, book) => {
+    const { data: current, error: checkError } = await client.from("bibli_livres")
+      .select("id,updated_at").eq("id", book.id).eq("updated_at", book.updated_at).maybeSingle();
+    if (checkError) throw checkError;
+    if (current?.id !== book.id || current.updated_at !== book.updated_at) {
+      throw new Error("La fiche a changé. Rouvrez-la avant d’envoyer la couverture.");
+    }
     const { blob, path } = await prepareCoverUpload(file);
-    const { error } = await supabase.storage
+    const { error } = await client.storage
       .from("bibli-covers")
       .upload(path, blob, {
         contentType: blob.type || "image/jpeg",
         cacheControl: "86400",
       });
     if (error) throw new Error("Envoi de la couverture impossible. " + error.message);
-    const { data } = supabase.storage.from("bibli-covers").getPublicUrl(path);
+    const { data } = client.storage.from("bibli-covers").getPublicUrl(path);
     return data.publicUrl;
   };
 
@@ -798,6 +809,8 @@ export default function Livres() {
     bookWrite.current = true;
     setEditLoading(true);
     setError("");
+    const identity = { ownerId: session.id, generation: session.generation };
+    let receipt;
     try {
       const categorie = resolveCategorySelection(
         editForm.categorie,
@@ -826,11 +839,19 @@ export default function Livres() {
         setError(validationError);
         return;
       }
+      const client = await pinnedClient(identity);
       if (validatedBook.isbn && validatedBook.isbn !== normalizeISBN(editLivre.isbn)
-        && await findExistingBook(validatedBook, editLivre.id)) {
+        && await findExistingBook(validatedBook, editLivre.id, client)) {
         throw new Error("Cet ISBN appartient déjà à une autre fiche.");
       }
-      couverture_url = editImageFile ? await uploadCover(editImageFile) : validatedBook.couverture_url;
+      if (editImageFile) {
+        couverture_url = recoverable?.file === editImageFile ? recoverable.url
+          : await uploadCover(editImageFile, client, editLivre);
+        assertIdentity(identity);
+        receipt = { bookId: editLivre.id, generation: identity.generation, file: editImageFile, url: couverture_url };
+      } else {
+        couverture_url = validatedBook.couverture_url;
+      }
 
       const updateData = {
         ...validatedBook,
@@ -839,17 +860,21 @@ export default function Livres() {
         disponible,
       };
 
-      const update = supabase.from("bibli_livres").update(updateData)
+      const update = client.from("bibli_livres").update(updateData)
         .eq("id", editLivre.id).eq("updated_at", editLivre.updated_at);
       const { data: saved, error: err } = await update.select("id");
+      assertIdentity(identity);
       if (err) throw err;
       if (saved?.[0]?.id !== editLivre.id) throw new Error("La fiche a changé ou n’est plus modifiable. Rouvrez-la avant de réessayer.");
 
+      receipt = undefined;
+      setUploadedCover(null);
       await logActivity({
         action_type: "livre_modifie",
         description: `Livre « ${editInput.titre} » modifié (ISBN: ${editInput.isbn || "—"} | Auteur: ${editInput.auteur || "—"} | Catégorie: ${editInput.categorie || "—"} | Éditeur: ${editInput.editeur || "—"} | Année: ${editInput.annee || "—"} | Statut: ${editInput.statut || "—"})`,
         user_info: session?.username || "",
-      });
+      }, client);
+      if (!sameDraftSession(identity)) return;
 
       setEditLivre(null);
       setEditCustomCategory("");
@@ -857,12 +882,12 @@ export default function Livres() {
       setEditImagePreview(null);
       await Promise.all([fetchLivres(), fetchCategories(), fetchShelves()]);
     } catch (err) {
-      const msg = err?.message || String(err);
-      if (shouldQueueWriteError(err)) {
-        setError("Connexion indisponible. Gardez cette fenêtre ouverte et réessayez après reconnexion.");
-      } else {
-        setError("Erreur lors de la modification : " + msg);
-      }
+      if (!sameDraftSession(identity)) return;
+      if (receipt) setUploadedCover(receipt);
+      const message = shouldQueueWriteError(err)
+        ? "Connexion indisponible. Vérifiez la fiche après reconnexion."
+        : "Erreur lors de la modification. " + (err?.message || "Réessayez.");
+      setError(message + (receipt ? " Couverture envoyée. Son association reste à vérifier. Vous pouvez la reprendre sans la renvoyer." : ""));
     } finally {
       bookWrite.current = false;
       setEditLoading(false);
@@ -1895,6 +1920,15 @@ export default function Livres() {
                     </div>
                   )}
                   <div className="flex-1 min-w-[180px] space-y-2">
+                    {recoverable && !editImageFile && (
+                      <button type="button" className="min-h-11 text-sm text-biblio-accent underline" onClick={() => {
+                        setEditImageFile(recoverable.file);
+                        setEditImagePreview(URL.createObjectURL(recoverable.file));
+                        setEditImagePreviewError(false);
+                      }}>
+                        Reprendre la couverture déjà envoyée
+                      </button>
+                    )}
                     <label className="focus-within:ring-2 focus-within:ring-biblio-accent flex items-center gap-2 px-3 py-2 bg-white/5 border border-white/10 rounded-lg cursor-pointer hover:bg-white/10 text-sm text-biblio-muted transition-colors">
                       <ImagePlus className="w-4 h-4" />
                       {editImageFile ? editImageFile.name : "Changer l'image…"}

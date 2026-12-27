@@ -1,4 +1,6 @@
 import { supabase } from "./supabase";
+import { assertIdentity, pinnedClient } from "./draftSession";
+import { settingsRequest } from "./settingsDraft";
 
 const DEFAULT_HOURS = {
   lundi: { ouvert: true, debut: "08:00", fin: "17:00" },
@@ -34,30 +36,27 @@ const RETIRED_SETTINGS = new Set([
   "library_arrival_video_url", "library_arrival_video_title",
 ]);
 
-/** Charge tous les paramètres depuis Supabase et merge les valeurs par défaut */
+export async function getStoredSettings(client = supabase) {
+  const { data, error } = await client.from("bibli_settings").select("key, value");
+  if (error || !Array.isArray(data)) throw new Error("Lecture des paramètres impossible.");
+  return Object.fromEntries(data.filter(({ key }) => !RETIRED_SETTINGS.has(key))
+    .map(({ key, value }) => [key, value]));
+}
+
 export async function getSettings() {
-  const { data, error } = await supabase.from("bibli_settings").select("key, value");
-  if (error) throw error;
-  const result = { ...SETTING_DEFAULTS };
-  (data || []).forEach(({ key, value }) => {
-    if (!RETIRED_SETTINGS.has(key)) result[key] = value;
-  });
-  return result;
+  return { ...SETTING_DEFAULTS, ...await getStoredSettings() };
 }
 
-/** Sauvegarde un objet entier de paramètres {@link {[key]: value}} */
-export async function saveSettings(obj) {
-  const rows = Object.entries(obj).filter(([key]) => !RETIRED_SETTINGS.has(key)).map(([key, value]) => ({ key, value }));
-  if (!rows.length) return;
-  const { error } = await supabase.from("bibli_settings").upsert(rows);
+export async function saveSettings(changes, stored, identity) {
+  const client = await pinnedClient(identity);
+  const request = settingsRequest(changes, stored, SETTING_DEFAULTS);
+  const count = Object.keys(changes).length;
+  if (!count) return client;
+  const { data, error } = await client.rpc("bibli_save_settings_if_current", request);
+  assertIdentity(identity);
   if (error) throw error;
-}
-
-/** Sauvegarde un seul paramètre */
-export async function saveSetting(key, value) {
-  if (RETIRED_SETTINGS.has(key)) throw new Error("Ce paramètre n'est plus utilisé.");
-  const { error } = await supabase.from("bibli_settings").upsert({ key, value });
-  if (error) throw error;
+  if (data !== count) throw new Error("Enregistrement non confirmé.");
+  return client;
 }
 
 export const ACCENT_COLOR_HEX_MAP = {

@@ -11,9 +11,10 @@ import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { supabase } from "../lib/supabase";
-import { draftIdentity, pinnedClient } from "../lib/draftSession";
+import { draftIdentity, pinnedClient, sameDraftSession } from "../lib/draftSession";
 import { useRealtimeTables } from "../lib/realtime";
 import { SETTING_DEFAULTS, saveSettings } from "../lib/settings";
+import { editSetting, pendingSettings, remainingSettings } from "../lib/settingsDraft";
 import { sendEmail, buildReminderEmail } from "../lib/email";
 import {
   Bell,
@@ -71,14 +72,17 @@ export default function Notifications() {
   }
   const canEdit = session?.role === "super_admin";
   const seeLoans = can("prets_voir");
-  return <ReminderPage key={`${session?.id}/${canEdit}/${seeLoans}`} canEdit={canEdit} seeLoans={seeLoans} />;
+  return <ReminderPage key={`${session?.generation}/${canEdit}/${seeLoans}`} canEdit={canEdit} seeLoans={seeLoans} />;
 }
 
 function ReminderPage({ canEdit, seeLoans }) {
+  const { session } = useAuth();
   const today = useLibraryDay();
   const [storedSettings, setStoredSettings] = useState(null);
   const [draft, setDraft] = useState({});
-  const settings = { ...storedSettings, ...draft };
+  const { patch, conflict } = pendingSettings(draft, storedSettings);
+  const confirmed = { ...SETTING_DEFAULTS, ...storedSettings };
+  const settings = { ...confirmed, ...patch };
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -117,7 +121,7 @@ function ReminderPage({ canEdit, seeLoans }) {
       if (!seeLoans && !canEdit) return {};
       const { data, error } = await supabase.from("bibli_settings").select("key,value").in("key", reminderKeys);
       if (error) throw error;
-      return { ...SETTING_DEFAULTS, ...Object.fromEntries(data.map(row => [row.key, row.value])) };
+      return Object.fromEntries(data.map(row => [row.key, row.value]));
     },
     bibli_prets: () => seeLoans ? readAllRows(() => supabase.from("bibli_prets")
       .select("id,etudiant_id,date_retour_prevue,date_rappel,livres:bibli_livres(titre),etudiants:bibli_etudiants(nom,prenom,email)", {count:"exact"})
@@ -126,7 +130,7 @@ function ReminderPage({ canEdit, seeLoans }) {
       .or(`date_retour_prevue.lte.${shiftDay(today, 30)},date_rappel.eq.${today}`)) : [],
   }), [today, canEdit, seeLoans]);
 
-  const loadAll = useCallback(async changed => {
+  const loadAll = useCallback(async (changed, discard = false) => {
     const current = ++revision.current;
     try {
       if (!changed) {
@@ -137,8 +141,10 @@ function ReminderPage({ canEdit, seeLoans }) {
         ? new Set([...changed, "bibli_prets"]) : changed;
       const { bibli_settings: settings, bibli_prets: loans } = await readReminders(refresh);
       if (revision.current !== current) return;
-      const lists = reminderLists(loans, settings, today);
+      const lists = reminderLists(loans, { ...SETTING_DEFAULTS, ...settings }, today);
       setStoredSettings(settings);
+      setDraft(previous => discard === true ? {} : remainingSettings(previous, settings, SETTING_DEFAULTS));
+      if (discard === true) setError("");
       setTodayReminders(lists.current);
       setPreviewLoans(lists.preview);
       setLoadError("");
@@ -172,8 +178,21 @@ function ReminderPage({ canEdit, seeLoans }) {
     ...(seeLoans ? ["bibli_prets", "bibli_etudiants", "bibli_livres"] : []),
   ], loadAll);
 
+  const discardChanges = async () => {
+    if (!canEdit || writing.current) return;
+    writing.current = true;
+    setSaving(true);
+    try {
+      await loadAll(undefined, true);
+    } finally {
+      writing.current = false;
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
-    if (!canEdit || !storedSettings || writing.current || loadError || !Object.keys(draft).length) return;
+    if (!canEdit || !storedSettings || writing.current || loadError || conflict || !Object.keys(patch).length) return;
+    const identity = { ownerId: session.id, generation: session.generation };
     const reminderDays = Number(settings.reminder_days_before);
     if (!Number.isInteger(reminderDays) || reminderDays < 1 || reminderDays > 30) {
       setError("Le délai doit être un nombre entier entre 1 et 30 jours.");
@@ -183,18 +202,22 @@ function ReminderPage({ canEdit, seeLoans }) {
     try {
       setSaving(true);
       setError("");
-      const changed = { ...draft };
+      const changed = { ...patch };
       if ("reminder_days_before" in changed) changed.reminder_days_before = String(reminderDays);
-      await saveSettings(changed);
-      if (!active.current) return;
+      await saveSettings(changed, storedSettings, identity);
+      if (!active.current || !sameDraftSession(identity)) return;
       setStoredSettings(previous => ({ ...previous, ...changed }));
       setDraft({});
       setSaved(true);
       clearTimeout(savedTimer.current);
       savedTimer.current = setTimeout(() => setSaved(false), 3000);
       await loadAll(new Set(["bibli_settings"]));
-    } catch {
-      setError("Enregistrement non confirmé. Vérifie les paramètres avant de réessayer.");
+    } catch (problem) {
+      if (!active.current || !sameDraftSession(identity)) return;
+      setError(problem?.code === "PT409"
+        ? "Les paramètres ont changé. Vérifie les valeurs enregistrées."
+        : "Enregistrement non confirmé. Vérifie les paramètres avant de réessayer.");
+      await loadAll(new Set(["bibli_settings"]));
     } finally {
       writing.current = false;
       setSaving(false);
@@ -291,7 +314,7 @@ function ReminderPage({ canEdit, seeLoans }) {
     if (!canEdit || writing.current) return;
     setSaved(false);
     setError("");
-    setDraft(previous => ({ ...previous, [key]: value }));
+    setDraft(previous => editSetting(previous, storedSettings, SETTING_DEFAULTS, key, value));
   };
 
   if (loading) {
@@ -329,12 +352,6 @@ function ReminderPage({ canEdit, seeLoans }) {
           <button disabled={todayLoading} className="underline" onClick={() => loadAll()}>Réessayer</button>
         </p>
       )}
-      {error && (
-        <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          {error}
-        </div>
-      )}
 
       {seeLoans && !loadError && <>
       {/* Rappels du jour */}
@@ -357,7 +374,7 @@ function ReminderPage({ canEdit, seeLoans }) {
           </button>
         </div>
 
-        {settings.send_reminder_emails !== "true" && (
+        {confirmed.send_reminder_emails !== "true" && (
           <p className="text-sm text-biblio-muted mb-3">Envoi automatique suspendu. Les rappels manuels restent disponibles.</p>
         )}
         {todayLoading ? (
@@ -452,11 +469,19 @@ function ReminderPage({ canEdit, seeLoans }) {
         </div>
       </fieldset>
 
-      {/* Bouton de sauvegarde */}
-      <div className="flex items-center gap-3">
+      {(conflict || error) && (
+        <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm">
+          <p>{conflict ? "Ces paramètres ont changé ailleurs. Vérifie la dernière version avant de les modifier." : error}</p>
+          <button type="button" disabled={saving} className="mt-2 min-h-11 underline"
+            onClick={discardChanges}>
+            Recharger les paramètres et abandonner le brouillon
+          </button>
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-3">
         <button
           onClick={handleSave}
-          disabled={saving || !storedSettings || !Object.keys(draft).length}
+          disabled={saving || conflict || !storedSettings || !Object.keys(patch).length}
           className="flex items-center gap-2 px-6 py-2.5 bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg font-medium transition-colors disabled:opacity-60"
         >
           {saving ? (

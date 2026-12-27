@@ -13,9 +13,9 @@ export async function logActivity({
   action_type,
   description,
   user_info = "",
-}) {
+}, client = supabase) {
   try {
-    await supabase
+    await client
       .from("bibli_activity_logs")
       .insert([{ action_type, description, user_info }]);
   } catch {

@@ -52,7 +52,9 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
   const [photoErrorCount, setPhotoErrorCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [copiedIsbn, setCopiedIsbn] = useState("");
+  const [copyResult, setCopyResult] = useState(null);
+  const copyRequest = useRef(0);
+  const copyTimer = useRef(null);
   const [preview, setPreview] = useState(null);
   const [bookToDelete, setBookToDelete] = useState(null);
   const [deletingId, setDeletingId] = useState("");
@@ -76,6 +78,7 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
     const controller = new AbortController();
     const load = async () => {
       setLoading(true);
+      setCopyResult(null);
       setError("");
       setPhotoErrorCount(0);
       const from = (page - 1) * PAGE_SIZE;
@@ -135,7 +138,13 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
       setLoading(false);
       setError("Chargement impossible. Vérifiez la connexion puis réessayez.");
     });
-    return () => { active = false; controller.abort(); };
+    const invalidate = () => {
+      active = false;
+      controller.abort();
+      copyRequest.current++;
+      clearTimeout(copyTimer.current);
+    };
+    return invalidate;
   }, [page, reloadKey]);
 
   const prepareAdd = async (book) => {
@@ -205,8 +214,11 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
     });
   };
 
-  const copyIsbn = async (isbn) => {
+  const copyIsbn = async ({ id, isbn }) => {
     if (!isbn) return;
+    const request = ++copyRequest.current;
+    clearTimeout(copyTimer.current);
+    setCopyResult(null);
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(isbn);
@@ -222,10 +234,13 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
           if (!document.execCommand("copy")) throw new Error("copy_failed");
         } finally { fallback.remove(); }
       }
-      setCopiedIsbn(isbn);
-      window.setTimeout(() => setCopiedIsbn((value) => value === isbn ? "" : value), 1800);
+      if (request !== copyRequest.current) return;
+      setCopyResult({ id, success: true });
+      copyTimer.current = window.setTimeout(() => {
+        if (copyRequest.current === request) setCopyResult(null);
+      }, 1800);
     } catch {
-      setError(`Copie impossible automatiquement. ISBN à copier : ${isbn}`);
+      if (request === copyRequest.current) setCopyResult({ id, success: false });
     }
   };
 
@@ -275,8 +290,8 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
               <div className="mt-3 space-y-1"><p className="font-medium">{book.titre_suggere || "Titre non encore identifié"}</p><p className="text-xs text-biblio-muted">{book.auteur_suggere || "Auteur inconnu"}{book.isbn ? ` · ISBN ${book.isbn}` : ""}</p>{book.emplacement && <p className="text-xs text-biblio-muted">Rangée : {formatShelfLocation(book.emplacement)}</p>}<p className="text-xs text-biblio-accent">{STATUS[book.status] || book.status}</p>{book.notes && <p className="text-xs text-biblio-muted">Note : {book.notes}</p>}</div>
               <div className="mt-4 flex flex-wrap gap-2">
                 {book.isbn && (
-                  <button type="button" onClick={() => copyIsbn(book.isbn)} className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-biblio-text hover:bg-white/20">
-                    <Copy className="h-3.5 w-3.5" /> {copiedIsbn === book.isbn ? "ISBN copié ✓" : "Copier ISBN"}
+                  <button type="button" onClick={() => copyIsbn(book)} className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-biblio-text hover:bg-white/20">
+                    <Copy className="h-3.5 w-3.5" /> {copyResult?.id === book.id && copyResult.success ? "ISBN copié ✓" : "Copier ISBN"}
                   </button>
                 )}
                 {searchLinks(book).map((link) => (
@@ -285,6 +300,12 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
                   </a>
                 ))}
               </div>
+              {copyResult?.id === book.id && !copyResult.success && (
+                <p role="alert" className="mt-2 text-sm text-biblio-danger">
+                  Copie impossible. ISBN à copier manuellement{" "}
+                  <span className="select-all font-mono">{book.isbn}</span>
+                </p>
+              )}
               <div className="mt-3 flex flex-wrap gap-2">
                 {can("livres_modifier") && <button type="button" disabled={Boolean(preparingId || deletingId)} onClick={() => prepareAdd(book)} className="flex items-center gap-2 rounded-lg bg-biblio-accent px-3 py-2 text-sm text-white"><PlusCircle className="h-4 w-4" /> {preparingId === book.id ? "Préparation…" : "Préparer l’ajout"}</button>}
                 {can("livres_supprimer") && (

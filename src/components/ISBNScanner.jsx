@@ -34,6 +34,8 @@ export default function ISBNScanner({ onScan, onClose, mode = "isbn" }) {
   const [confirming, setConfirming] = useState(false);
   const confirmation = useRef(null);
   const [torch, setTorch] = useState(false);
+  const [changingTorch, setChangingTorch] = useState(false);
+  const torchAttempt = useRef(null);
   const [sound, setSound] = useState(true);
   const [pendingCode, setPendingCode] = useState("");
   const [facingMode, setFacingMode] = useState("environment");
@@ -64,6 +66,8 @@ export default function ISBNScanner({ onScan, onClose, mode = "isbn" }) {
     controlsRef.current = null;
     stopMedia(streamRef.current);
     streamRef.current = null;
+    torchAttempt.current = null;
+    setChangingTorch(false);
     setTorch(false);
     if (videoRef.current) videoRef.current.srcObject = null;
   }, []);
@@ -228,13 +232,27 @@ export default function ISBNScanner({ onScan, onClose, mode = "isbn" }) {
 
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks?.()[0];
-    if (!track?.applyConstraints) return;
-    if (!track.getCapabilities?.().torch) return setErrorMsg("La torche n’est pas disponible sur cette caméra.");
+    const attempt = cameraAttempt.current;
+    if (!track || torchAttempt.current !== null) return;
+    const target = !torch;
+    const currentTrack = () => cameraAttempt.current === attempt && track.readyState !== "ended";
+    torchAttempt.current = attempt;
+    setChangingTorch(true);
     try {
-      await track.applyConstraints({ advanced: [{ torch: !torch }] });
-      setTorch((value) => !value);
-      setErrorMsg("");
-    } catch { setErrorMsg("La torche n’est pas disponible sur cette caméra."); }
+      if (!track.applyConstraints || !track.getCapabilities?.()?.torch) throw new Error("unsupported");
+      await track.applyConstraints({ advanced: [{ torch: target }] });
+      if (currentTrack()) {
+        setTorch(target);
+        setErrorMsg("");
+      }
+    } catch {
+      if (currentTrack()) setErrorMsg("La torche n’est pas disponible sur cette caméra.");
+    } finally {
+      if (torchAttempt.current === attempt) {
+        torchAttempt.current = null;
+        setChangingTorch(false);
+      }
+    }
   };
 
   const confirmScan = async () => {
@@ -292,7 +310,7 @@ export default function ISBNScanner({ onScan, onClose, mode = "isbn" }) {
               {mode === "isbn" ? "Cadrez l’ISBN ou le QR Bibl’ESI du livre." : "Cadrez le QR de la carte étudiante."} Évitez les reflets.
             </p>
             <div className="flex gap-2">
-              <button type="button" onClick={toggleTorch} aria-pressed={torch} className="flex min-h-11 flex-1 items-center justify-center gap-1 rounded-lg bg-white/10 text-sm font-medium hover:bg-white/20">
+              <button type="button" onClick={toggleTorch} disabled={changingTorch} aria-busy={changingTorch} aria-pressed={torch} className="flex min-h-11 flex-1 items-center justify-center gap-1 rounded-lg bg-white/10 text-sm font-medium hover:bg-white/20">
                 <Lightbulb className="h-4 w-4" aria-hidden="true" />Torche
               </button>
               <button type="button" onClick={() => setSound(value => !value)} aria-pressed={sound} className="flex min-h-11 flex-1 items-center justify-center gap-1 rounded-lg bg-white/10 text-sm font-medium hover:bg-white/20">
