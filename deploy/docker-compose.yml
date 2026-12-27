@@ -2,15 +2,18 @@ services:
   public:
     build:
       context: ${BIBLIESI_PUBLIC_CONTEXT:-../../bibli-esi-public}
-      args:
-        VITE_SUPABASE_URL: https://supabase.75.119.140.201.nip.io
-        VITE_SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
     container_name: bibliesi-public
     restart: unless-stopped
     networks: [coolify]
     labels:
       traefik.enable: "true"
       traefik.docker.network: coolify
+      traefik.http.middlewares.bibliesi-public-https.redirectscheme.scheme: https
+      traefik.http.middlewares.bibliesi-public-https.redirectscheme.permanent: "true"
+      traefik.http.routers.bibliesi-public-http.rule: Host(`bibliesi-public.75.119.140.201.nip.io`)
+      traefik.http.routers.bibliesi-public-http.entrypoints: http
+      traefik.http.routers.bibliesi-public-http.middlewares: bibliesi-public-https
+      traefik.http.routers.bibliesi-public-http.service: bibliesi-public
       traefik.http.routers.bibliesi-public.rule: Host(`bibliesi-public.75.119.140.201.nip.io`)
       traefik.http.routers.bibliesi-public.entrypoints: https
       traefik.http.routers.bibliesi-public.tls: "true"
@@ -29,6 +32,12 @@ services:
     labels:
       traefik.enable: "true"
       traefik.docker.network: coolify
+      traefik.http.middlewares.bibliesi-admin-https.redirectscheme.scheme: https
+      traefik.http.middlewares.bibliesi-admin-https.redirectscheme.permanent: "true"
+      traefik.http.routers.bibliesi-admin-http.rule: Host(`bibliesi-admin.75.119.140.201.nip.io`)
+      traefik.http.routers.bibliesi-admin-http.entrypoints: http
+      traefik.http.routers.bibliesi-admin-http.middlewares: bibliesi-admin-https
+      traefik.http.routers.bibliesi-admin-http.service: bibliesi-admin
       traefik.http.routers.bibliesi-admin.rule: Host(`bibliesi-admin.75.119.140.201.nip.io`)
       traefik.http.routers.bibliesi-admin.entrypoints: https
       traefik.http.routers.bibliesi-admin.tls: "true"
@@ -50,7 +59,7 @@ services:
       VITE_EMAILJS_PUBLIC_KEY: ${VITE_EMAILJS_PUBLIC_KEY:-}
 
   api-proxy:
-    image: nginx:1.27-alpine
+    image: nginx:1.30.9-alpine@sha256:f0727776f9401cbf050049551a438f4a5343b007220b14c9432af54a0bb9a849
     container_name: bibliesi-supabase-proxy
     restart: unless-stopped
     volumes:
@@ -59,6 +68,12 @@ services:
     labels:
       traefik.enable: "true"
       traefik.docker.network: coolify
+      traefik.http.middlewares.bibliesi-supabase-https.redirectscheme.scheme: https
+      traefik.http.middlewares.bibliesi-supabase-https.redirectscheme.permanent: "true"
+      traefik.http.routers.bibliesi-supabase-http.rule: Host(`supabase.75.119.140.201.nip.io`)
+      traefik.http.routers.bibliesi-supabase-http.entrypoints: http
+      traefik.http.routers.bibliesi-supabase-http.middlewares: bibliesi-supabase-https
+      traefik.http.routers.bibliesi-supabase-http.service: bibliesi-supabase
       traefik.http.routers.bibliesi-supabase.rule: Host(`supabase.75.119.140.201.nip.io`)
       traefik.http.routers.bibliesi-supabase.entrypoints: https
       traefik.http.routers.bibliesi-supabase.tls: "true"

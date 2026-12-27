@@ -3,12 +3,13 @@ import { customFieldType } from "../lib/catalogPropTypes";
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import Papa from "papaparse";
 import { usePermissions } from "../contexts/usePermissions";
 import { readAllRows } from "../lib/readAllRows";
 import { libraryDay } from "../lib/circulation";
 import { supabase } from "../lib/supabase";
+import { studentCustomFields } from "../lib/adminMetrics";
 import { useRealtimeTables } from "../lib/realtime";
 import { logActivity } from "../lib/activityLog";
 import { useAuth } from "../contexts/useAuth";
@@ -59,26 +60,26 @@ function CustomFieldsEditor({ fields, onChange }) {
   return (
     <div className="space-y-2">
       {fields.map((f, i) => (
-        <div key={i} className="flex gap-2 items-center">
+        <div key={i} className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 items-center sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
           <input
             aria-label="Nom du champ personnalisé"
             value={f.key}
             onChange={(e) => updateField(i, "key", e.target.value)}
             placeholder="Clé (ex: promotion)"
-            className="bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-biblio-text placeholder-biblio-muted focus:outline-none focus:ring-2 focus:ring-biblio-accent flex-1"
+            className="bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-biblio-text placeholder-biblio-muted focus:outline-none focus:ring-2 focus:ring-biblio-accent min-w-0 w-full"
           />
           <input
             aria-label="Valeur du champ personnalisé"
             value={f.value}
             onChange={(e) => updateField(i, "value", e.target.value)}
             placeholder="Valeur (ex: BAC2)"
-            className="bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-biblio-text placeholder-biblio-muted focus:outline-none focus:ring-2 focus:ring-biblio-accent flex-1"
+            className="bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-biblio-text placeholder-biblio-muted focus:outline-none focus:ring-2 focus:ring-biblio-accent min-w-0 w-full"
           />
           <button
             type="button"
             aria-label="Supprimer le champ personnalisé"
             onClick={() => removeField(i)}
-            className="text-biblio-muted hover:text-biblio-danger transition-colors shrink-0"
+            className="text-biblio-muted hover:text-biblio-danger transition-colors grid place-items-center size-10 col-start-2 row-start-1 row-span-2 sm:col-start-3 sm:row-span-1"
           >
             <Trash2 className="w-4 h-4" />
           </button>
@@ -112,6 +113,9 @@ function ImportCSVModal({ onClose, onImported }) {
     setSuccess("");
     setPreview([]);
     e.target.value = "";
+    if (!/\.csv$/i.test(file.name) || !file.size || file.size > 5 * 1024 * 1024) {
+      return setError("Choisissez un fichier CSV non vide de 5 Mo maximum.");
+    }
     Papa.parse(file, {
       header: true,
       skipEmptyLines: "greedy",
@@ -119,6 +123,10 @@ function ImportCSVModal({ onClose, onImported }) {
         .toLowerCase().replace(/\s+/g, "_"),
       complete: (results) => {
         if (request !== currentFile.current) return;
+        if (Object.keys(results.meta.renamedHeaders || {}).length) return setError("En-têtes en double dans le fichier CSV.");
+        if (!["nom", "prenom", "numero_etudiant"].every((key) => results.meta.fields?.includes(key))) {
+          return setError("Les colonnes nom, prenom et numero_etudiant sont obligatoires.");
+        }
         if (results.errors.length) return setError("CSV illisible. Vérifiez les colonnes et le séparateur.");
         const rows = [];
         for (const [index, raw] of results.data.entries()) {
@@ -164,11 +172,12 @@ function ImportCSVModal({ onClose, onImported }) {
     <MotionOverlay className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div
         className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-        onClick={onClose}
+        onClick={loading ? undefined : onClose}
       />
       <div data-motion-panel className="relative bg-biblio-card border border-white/10 rounded-2xl shadow-xl p-6 w-full max-w-2xl space-y-5 max-h-[90vh] overflow-y-auto">
         <button
           aria-label="Fermer"
+          disabled={loading}
           onClick={onClose}
           className="absolute top-4 right-4 text-biblio-muted hover:text-biblio-text transition-colors"
         >
@@ -267,8 +276,9 @@ function ImportCSVModal({ onClose, onImported }) {
           </div>
         )}
 
-        <div className="flex gap-3 justify-end pt-2">
+        <div className="flex flex-wrap gap-3 justify-end pt-2">
           <button
+            disabled={loading}
             onClick={onClose}
             className="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-biblio-text text-sm font-medium transition-colors"
           >
@@ -321,6 +331,7 @@ export default function Etudiants() {
   const { session } = useAuth();
   const { can } = usePermissions();
   const lastRequest = useRef(0);
+  const canReadLoans = can("prets_voir");
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [etudiants, setEtudiants] = useState([]);
@@ -345,20 +356,15 @@ export default function Etudiants() {
   const [sortMode, setSortMode] = useState("nom_az");
   const [page, setPage] = useState(1);
 
-  useEffect(() => {
-    fetchData();
-  }, []);
-  useRealtimeTables(["bibli_etudiants", "bibli_prets", "bibli_livres"], () => fetchData());
-
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     const request = ++lastRequest.current;
     try {
       const [students, loans] = await Promise.all([
         readAllRows(() => supabase.from("bibli_etudiants")
           .select("id, nom, prenom, email, numero_etudiant, notes_admin, champs_custom, photo_url, date_inscription, updated_at", { count: "exact" })),
-        readAllRows(() => supabase.from("bibli_prets")
+        canReadLoans ? readAllRows(() => supabase.from("bibli_prets")
           .select("id, etudiant_id, date_pret, date_retour_prevue, statut, rendu, livres:bibli_livres(titre)", { count: "exact" })
-          .eq("rendu", false)),
+          .eq("rendu", false)) : [],
       ]);
       if (request !== lastRequest.current) return;
       setEtudiants(students);
@@ -369,23 +375,26 @@ export default function Etudiants() {
     } finally {
       if (request === lastRequest.current) setLoading(false);
     }
-  };
+  }, [canReadLoans]);
+  useEffect(() => {
+    fetchData();
+    const invalidate = () => { lastRequest.current += 1; };
+    return invalidate;
+  }, [fetchData]);
+  useRealtimeTables(canReadLoans ? ["bibli_etudiants", "bibli_prets", "bibli_livres"] : ["bibli_etudiants"], fetchData);
 
   // Normalise champs_custom depuis la DB (JSON object → array of {key, value})
-  const parseCustomFields = (raw) => {
-    if (!raw) return [];
-    if (Array.isArray(raw)) return raw;
-    return Object.entries(raw).map(([key, value]) => ({
-      key,
-      value: String(value),
-    }));
-  };
+  const parseCustomFields = raw => studentCustomFields(raw).map(([key, value]) => ({ key, value }));
 
   // Transforme [{ key, value }] → { key: value } pour stockage
   const serializeCustomFields = (arr) => {
-    const obj = {};
+    const obj = Object.create(null);
     arr.forEach(({ key, value }) => {
-      if (key.trim()) obj[key.trim()] = value;
+      const name = key.trim();
+      if (!name && !value.trim()) return;
+      if (!name) throw new Error("Indiquez le nom du champ personnalisé.");
+      if (Object.hasOwn(obj, name)) throw new Error("Deux champs personnalisés portent le même nom.");
+      obj[name] = value;
     });
     return obj;
   };
@@ -393,12 +402,12 @@ export default function Etudiants() {
   // Un seul parcours des prêts actifs, y compris pendant le tri par nombre de prêts.
   const loansByStudent = useMemo(() => {
     const map = new Map();
-    for (const loan of prets) {
+    for (const loan of canReadLoans ? prets : []) {
       if (!map.has(loan.etudiant_id)) map.set(loan.etudiant_id, []);
       map.get(loan.etudiant_id).push(loan);
     }
     return map;
-  }, [prets]);
+  }, [prets, canReadLoans]);
   const getPretsEtudiant = id => loansByStudent.get(id) || [];
   const getLivresEmpruntes = id => getPretsEtudiant(id).map(p => p.livres?.titre || "Titre inconnu");
   const hasRetard = id => getPretsEtudiant(id).some(p => getPretStatut(p) === "en_retard");
@@ -449,6 +458,7 @@ export default function Etudiants() {
         if (payload) {
           try {
             await enqueueOfflineAction({
+              ownerId: session?.id, generation: session?.generation,
               type: "student:create",
               label: `Étudiant : ${payload.numero_etudiant}`,
               payload: { ...payload, id },
@@ -514,7 +524,9 @@ export default function Etudiants() {
         prenom: editForm.prenom.trim(),
         numero_etudiant: editForm.numero_etudiant,
         notes_admin: editForm.notes_admin,
-        champs_custom: serializeCustomFields(editForm.champs_custom),
+        // Une correction du nom ne doit pas écraser les champs historiques non éditables.
+        ...(JSON.stringify(editForm.champs_custom) === JSON.stringify(parseCustomFields(editEtudiant.champs_custom))
+          ? {} : { champs_custom: serializeCustomFields(editForm.champs_custom) }),
       });
       if (validationError) {
         setError(validationError);
@@ -573,6 +585,7 @@ export default function Etudiants() {
         e.numero_etudiant?.toLowerCase().includes(q);
       if (!matchSearch) return false;
 
+      if (!canReadLoans) return true;
       if (filterMode === "en_retard") return hasRetard(e.id);
       if (filterMode === "avec_prets") return nbPretsEnCours(e.id) > 0;
       if (filterMode === "sans_prets") return nbPretsEnCours(e.id) === 0;
@@ -673,6 +686,7 @@ export default function Etudiants() {
             </label>
             <input
               id="student-id"
+              disabled={creating}
               required
               inputMode="numeric"
               pattern="[0-9]{4,12}"
@@ -685,7 +699,7 @@ export default function Etudiants() {
               L&apos;identité technique et l&apos;e-mail sont générés automatiquement.
             </p>
           </div>
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-3">
             <button
               type="submit"
               disabled={creating}
@@ -695,6 +709,7 @@ export default function Etudiants() {
             </button>
             <button
               type="button"
+              disabled={creating}
               onClick={() => setShowForm(false)}
               className="px-5 py-2.5 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg font-medium transition-colors"
             >
@@ -728,9 +743,10 @@ export default function Etudiants() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         {/* Filter tabs */}
         <div className="flex flex-wrap gap-2">
-          {FILTER_OPTIONS.map((opt) => (
+          {FILTER_OPTIONS.filter(opt => canReadLoans || opt.value === "tous").map((opt) => (
             <button
               key={opt.value}
+              aria-pressed={filterMode === opt.value}
               onClick={() => handleFilterChange(opt.value)}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
                 filterMode === opt.value
@@ -742,7 +758,7 @@ export default function Etudiants() {
               <span
                 className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold ${
                   filterMode === opt.value
-                    ? "bg-white/20 text-white"
+                    ? "ring-1 ring-current/50 text-inherit"
                     : "bg-white/10 text-biblio-muted"
                 }`}
               >
@@ -761,7 +777,7 @@ export default function Etudiants() {
             onChange={(e) => handleSortChange(e.target.value)}
             className="bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-sm text-biblio-text focus:outline-none focus:ring-2 focus:ring-biblio-accent"
           >
-            {SORT_OPTIONS.map((opt) => (
+            {SORT_OPTIONS.filter(opt => canReadLoans || opt.value !== "nb_prets").map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.label}
               </option>
@@ -817,13 +833,15 @@ export default function Etudiants() {
               </h2>
               <button
                 aria-label="Fermer"
+                disabled={editLoading}
                 onClick={() => setEditEtudiant(null)}
                 className="text-biblio-muted hover:text-biblio-text"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleEditSave} className="p-6 space-y-5">
+            <form onSubmit={handleEditSave} className="p-4 sm:p-6">
+              <fieldset disabled={editLoading} className="space-y-5 min-w-0">
               {error && <p role="alert" className="text-sm text-biblio-danger">{error}</p>}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -879,7 +897,7 @@ export default function Etudiants() {
                   <p className="text-xs font-medium text-biblio-muted block mb-1">
                     Email automatique
                   </p>
-                  <div className={`${INPUT_CLASS} bg-white/3 text-biblio-muted`}>
+                  <div className={`${INPUT_CLASS} bg-white/3 text-biblio-muted [overflow-wrap:anywhere]`}>
                     {buildStudentEmail(editForm.numero_etudiant) || "matricule@etu.he2b.be"}
                   </div>
                 </div>
@@ -909,7 +927,7 @@ export default function Etudiants() {
                   />
                 </div>
               </div>
-              <div className="flex gap-3 pt-2">
+              <div className="flex flex-wrap gap-3 pt-2">
                 <button
                   type="submit"
                   disabled={editLoading}
@@ -930,6 +948,7 @@ export default function Etudiants() {
                   Annuler
                 </button>
               </div>
+              </fieldset>
             </form>
           </div>
         </MotionOverlay>

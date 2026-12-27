@@ -3,12 +3,7 @@ import { studentType } from "../lib/catalogPropTypes";
 import { Trash2, BookOpen, Pencil, User, AlertTriangle } from "lucide-react";
 import { Link } from "react-router-dom";
 
-// Normalise champs_custom : supporte array [{key,value}] ou object {key:value}
-function normalizeCustomFields(raw) {
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw.map((item) => [item.key, item.value]);
-  return Object.entries(raw);
-}
+import { studentCustomFields } from "../lib/adminMetrics";
 
 export default function EtudiantCard({
   etudiant,
@@ -18,7 +13,7 @@ export default function EtudiantCard({
   onEdit,
   onNouveauPret,
 }) {
-  const customFields = normalizeCustomFields(etudiant.champs_custom);
+  const customFields = studentCustomFields(etudiant.champs_custom);
   const initials =
     (etudiant.prenom?.[0] || "").toUpperCase() +
     (etudiant.nom?.[0] || "").toUpperCase();

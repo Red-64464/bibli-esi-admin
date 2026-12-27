@@ -1,5 +1,7 @@
 import { AnimatePresence } from "motion/react";
-import { useState, useEffect, useRef } from "react";
+import { pageReader } from "../lib/adminMetrics";
+import { useLibraryDay } from "../lib/adminMetricsClock";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { usePermissions } from "../contexts/usePermissions";
 import { readAllRows } from "../lib/readAllRows";
 import { bookOptionLabel } from "../lib/loanBooks";
@@ -39,19 +41,33 @@ const STATUT_LABEL = {
 };
 
 export default function Reservations() {
+  const { can } = usePermissions();
+  if (!can("reservations") || !can("livres_voir") || !can("etudiants_voir")) {
+    return <p role="status">Tu n’as pas accès aux réservations.</p>;
+  }
+  return <ReservationsContent />;
+}
+
+function ReservationsContent() {
   const { session } = useAuth();
   const { can } = usePermissions();
   const lastRequest = useRef(0);
+  const lastOptions = useRef(0);
+  const writing = useRef(false);
+  const active = useRef(false);
   const [busy, setBusy] = useState(false);
   const [reservations, setReservations] = useState([]);
   const [livres, setLivres] = useState([]);
   const [etudiants, setEtudiants] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [optionsError, setOptionsError] = useState("");
+  const [loadingOptions, setLoadingOptions] = useState(true);
   const [showForm, setShowForm] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(null);
 
-  const today = libraryDay();
+  const today = useLibraryDay();
   const [form, setForm] = useState({
     livre_id: "",
     etudiant_id: "",
@@ -59,36 +75,89 @@ export default function Reservations() {
     notes: "",
   });
 
-  useEffect(() => {
-    fetchData();
-  }, []);
-
-  useRealtimeTables(["bibli_reservations", "bibli_prets", "bibli_livres", "bibli_etudiants"], () => fetchData());
-
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     const request = ++lastRequest.current;
     try {
-      const [bookings, books, students] = await Promise.all([
-        readAllRows(() => supabase.from("bibli_reservations")
-          .select("*, livres:bibli_livres(titre, isbn, disponible), etudiants:bibli_etudiants(nom, prenom)", { count: "exact" })),
-        readAllRows(() => supabase.from("bibli_livres").select("id, titre, isbn, emplacement, disponible", { count: "exact" })),
-        readAllRows(() => supabase.from("bibli_etudiants").select("id, nom, prenom, numero_etudiant", { count: "exact" })),
-      ]);
+      const bookings = await readAllRows(() => supabase.from("bibli_reservations")
+        .select("id,statut,date_reservation,date_souhaitee,notes,created_at,livres:bibli_livres(titre,disponible),etudiants:bibli_etudiants(nom,prenom)", { count: "exact" }));
       if (request !== lastRequest.current) return;
       setReservations(bookings.sort((a, b) => b.created_at.localeCompare(a.created_at)));
-      setLivres(books.sort((a, b) => a.titre.localeCompare(b.titre, "fr")));
-      setEtudiants(students.sort((a, b) => a.nom.localeCompare(b.nom, "fr")));
-      setError((message) => message.startsWith("Erreur de chargement") ? "" : message);
-    } catch (err) {
-      if (request === lastRequest.current) setError("Erreur de chargement : " + err.message);
+      setLoadError("");
+    } catch {
+      if (request === lastRequest.current) setLoadError("Impossible de charger les réservations.");
     } finally {
       if (request === lastRequest.current) setLoading(false);
     }
-  };
+  }, []);
+
+  // Le catalogue et la liste des étudiants ne servent qu’au formulaire.
+  // Une modification d’un livre ne force pas à recharger les étudiants.
+  const readOptions = useMemo(() => pageReader({
+    bibli_livres: () => readAllRows(() => supabase.from("bibli_livres")
+      .select("id,titre,isbn,emplacement,disponible", { count: "exact" })),
+    bibli_etudiants: () => readAllRows(() => supabase.from("bibli_etudiants")
+      .select("id,nom,prenom,numero_etudiant", { count: "exact" })),
+  }), []);
+  const fetchOptions = useCallback(async changed => {
+    const revision = ++lastOptions.current;
+    try {
+      const { bibli_livres: books, bibli_etudiants: students } = await readOptions(changed);
+      if (revision !== lastOptions.current) return;
+      setLivres([...books].sort((a, b) => a.titre.localeCompare(b.titre, "fr")));
+      setEtudiants([...students].sort((a, b) => a.nom.localeCompare(b.nom, "fr")));
+      setOptionsError("");
+    } catch {
+      if (revision === lastOptions.current) setOptionsError("Impossible de charger les livres et les étudiants.");
+    } finally {
+      if (revision === lastOptions.current) setLoadingOptions(false);
+    }
+  }, [readOptions]);
+
+  useEffect(() => {
+    active.current = true;
+    fetchData();
+    const invalidate = () => {
+      active.current = false;
+      lastRequest.current++;
+    };
+    return invalidate;
+  }, [fetchData]);
+  useEffect(() => {
+    if (!showForm) return;
+    fetchOptions();
+    const invalidate = () => { lastOptions.current++; };
+    return invalidate;
+  }, [showForm, fetchOptions]);
+  useRealtimeTables(["bibli_reservations", "bibli_livres", "bibli_etudiants"], changed => {
+    const optionsChanged = !changed || changed.has("bibli_livres") || changed.has("bibli_etudiants");
+    return Promise.all([
+      fetchData(),
+      showForm && optionsChanged ? fetchOptions(changed) : null,
+    ]);
+  });
+
+  function toggleForm() {
+    if (writing.current) return;
+    setError("");
+    setOptionsError("");
+    setLoadingOptions(true);
+    setShowForm(visible => !visible);
+  }
 
   const handleCreate = async (e) => {
     e.preventDefault();
-    if (!can("reservations") || busy || !form.livre_id || !form.etudiant_id) return;
+    if (!can("reservations") || writing.current || loadingOptions || optionsError || loadError) return;
+    if (form.date_souhaitee && form.date_souhaitee < libraryDay()) {
+      setError("Choisis une date à partir d’aujourd’hui.");
+      return;
+    }
+    const book = livres.find(l => l.id === form.livre_id);
+    const student = etudiants.find(e => e.id === form.etudiant_id);
+    if (!book || !student) {
+      setError("Sélectionne un livre et un étudiant encore disponibles dans la liste.");
+      return;
+    }
+    writing.current = true;
     setBusy(true);
     setError("");
     try {
@@ -104,37 +173,40 @@ export default function Reservations() {
       ]).select("id").single();
       if (err) throw err;
 
-      const livreNom =
-        livres.find((l) => l.id === form.livre_id)?.titre || form.livre_id;
-      const etud = etudiants.find((e) => e.id === form.etudiant_id);
+      if (!active.current) return;
       await logActivity({
         action_type: "reservation_creee",
-        description: `Réservation de « ${livreNom} » par ${etud ? `${etud.prenom} ${etud.nom}` : "étudiant"}`,
+        description: `Réservation de « ${book.titre} »`,
         user_info: session?.username || "",
       });
 
       setShowForm(false);
       setForm({ livre_id: "", etudiant_id: "", date_souhaitee: "", notes: "" });
       setError("");
-      await fetchData();
+      if (active.current) await fetchData();
     } catch (err) {
-      setError(err.code === "23505" ? "Cet étudiant a déjà une réservation active pour ce livre." : "Erreur lors de la réservation : " + err.message);
+      setError(err.code === "23505" ? "Cet étudiant a déjà une réservation active pour ce livre." : "Réservation non confirmée. Vérifie la liste avant de réessayer.");
+      if (active.current) await fetchData();
     } finally {
+      writing.current = false;
       setBusy(false);
     }
   };
 
   const handleConvertToPret = async (res) => {
-    if (busy || !can("reservations") || !can("prets_creer")) return;
+    if (writing.current || loadError || !can("reservations") || !can("prets_creer") || res.livres?.disponible !== true) return;
+    writing.current = true;
     setBusy(true);
     setError("");
     try {
       const { date_retour_prevue } = loanDates(await getSettings());
+      if (!active.current) return;
       const { data: loanId, error: convertError } = await supabase.rpc("bibli_convert_reservation", {
         reservation_id: res.id,
         expected_return: date_retour_prevue,
       });
       if (convertError) throw convertError;
+      if (!active.current) return;
       if (!loanId) throw new Error("La création du prêt n’a pas été confirmée.");
 
       await logActivity({
@@ -143,16 +215,19 @@ export default function Reservations() {
         user_info: session?.username || "",
       });
 
-      await fetchData();
-    } catch (err) {
-      setError("Erreur lors de la conversion : " + err.message);
+      if (active.current) await fetchData();
+    } catch {
+      setError("Conversion non confirmée. Vérifie la disponibilité du livre et la liste des prêts.");
+      if (active.current) await fetchData();
     } finally {
+      writing.current = false;
       setBusy(false);
     }
   };
 
   const handleCancel = async (id) => {
-    if (busy || !can("reservations")) return;
+    if (writing.current || loadError || !can("reservations")) return;
+    writing.current = true;
     setBusy(true);
     setError("");
     try {
@@ -164,11 +239,15 @@ export default function Reservations() {
         .select("id")
         .maybeSingle();
       if (err) throw err;
+      if (!active.current) return;
       if (!cancelled) throw new Error("Cette réservation a déjà été traitée ou n’est plus accessible.");
-      await fetchData();
-    } catch (err) {
-      setError("Erreur : " + err.message);
+      await logActivity({ action_type: "reservation_annulee", description: "Réservation annulée", user_info: session?.username || "" });
+      if (active.current) await fetchData();
+    } catch {
+      setError("Annulation non confirmée. Vérifie que cette réservation est encore active.");
+      if (active.current) await fetchData();
     } finally {
+      writing.current = false;
       setBusy(false);
       setConfirmDelete(null);
     }
@@ -190,15 +269,16 @@ export default function Reservations() {
             <BookMarked className="w-8 h-8 text-biblio-accent" />
             Réservations
           </h1>
-          <p className="text-biblio-muted mt-1">
+          {!loading && !loadError && <p className="text-biblio-muted mt-1">
             {activeReservations.length} réservation
             {activeReservations.length !== 1 ? "s" : ""} active
             {activeReservations.length !== 1 ? "s" : ""}
-          </p>
+          </p>}
         </div>
         <button
-          disabled={!can("reservations") || busy}
-          onClick={() => setShowForm(!showForm)}
+          disabled={busy || (!showForm && (loading || Boolean(loadError)))}
+          aria-expanded={showForm}
+          onClick={toggleForm}
           className="px-5 py-2.5 bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg font-medium transition-colors flex items-center gap-2"
         >
           <Plus className="w-5 h-5" /> Nouvelle réservation
@@ -213,6 +293,12 @@ export default function Reservations() {
           className="bg-biblio-card rounded-xl border border-white/10 p-6 space-y-5"
         >
           <h2 className="text-lg font-semibold">Nouvelle réservation</h2>
+          {loadingOptions ? (
+            <p role="status">Chargement des livres et des étudiants…</p>
+          ) : optionsError ? (
+            <p role="alert">{optionsError} <button type="button" className="underline" onClick={() => fetchOptions()}>Réessayer</button></p>
+          ) : (
+          <fieldset disabled={busy || Boolean(loadError)} className="min-w-0 space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label htmlFor="booking-book" className="text-xs font-medium text-biblio-muted block mb-1">
@@ -224,7 +310,6 @@ export default function Reservations() {
                 onChange={(e) => setForm({ ...form, livre_id: e.target.value })}
                 required
                 className={INPUT_CLASS + " w-full"}
-                style={{ colorScheme: "dark" }}
               >
                 <option value="">-- Choisir un livre --</option>
                 {livres.map((l) => (
@@ -246,7 +331,6 @@ export default function Reservations() {
                 }
                 required
                 className={INPUT_CLASS + " w-full"}
-                style={{ colorScheme: "dark" }}
               >
                 <option value="">-- Choisir un étudiant --</option>
                 {etudiants.map((e) => (
@@ -277,6 +361,7 @@ export default function Reservations() {
               </label>
               <textarea
                 id="booking-notes"
+                maxLength={10000}
                 rows={2}
                 value={form.notes}
                 onChange={(e) => setForm({ ...form, notes: e.target.value })}
@@ -285,7 +370,7 @@ export default function Reservations() {
               />
             </div>
           </div>
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-3">
             <button
               type="submit"
               disabled={busy}
@@ -295,23 +380,27 @@ export default function Reservations() {
             </button>
             <button
               type="button"
-              onClick={() => setShowForm(false)}
+              onClick={toggleForm}
               className="px-5 py-2.5 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg font-medium transition-colors"
             >
               Annuler
             </button>
           </div>
+          </fieldset>
+          )}
         </form>
       )}
 
       {error && (
-        <div className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
+        <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           {error}
         </div>
       )}
 
-      {loading ? (
+      {loadError ? (
+        <p role="alert">{loadError} <button className="underline" onClick={fetchData}>Réessayer</button></p>
+      ) : loading ? (
         <div className="flex justify-center py-12">
           <Loader2 className="w-8 h-8 animate-spin text-biblio-accent" />
         </div>
@@ -349,22 +438,22 @@ export default function Reservations() {
                           ` · Souhaité pour ${formatDate(r.date_souhaitee)}`}
                       </p>
                       {r.notes && (
-                        <p className="text-xs text-biblio-muted italic mt-0.5">
+                        <p className="text-xs text-biblio-muted italic mt-0.5 break-words">
                           {r.notes}
                         </p>
                       )}
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center flex-wrap gap-2">
                       <span
                         className={`text-xs px-2 py-0.5 rounded-full font-medium ${STATUT_STYLE[r.statut] || "bg-white/10 text-biblio-muted"}`}
                       >
                         {STATUT_LABEL[r.statut] || r.statut}
                       </span>
                       <button
-                        disabled={busy || !can("reservations") || !can("prets_creer") || r.livres?.disponible === false}
+                        disabled={busy || !can("reservations") || !can("prets_creer") || r.livres?.disponible !== true}
                         onClick={() => handleConvertToPret(r)}
                         className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium disabled:opacity-50 bg-biblio-accent hover:bg-biblio-accent-hover text-white rounded-lg transition-colors"
-                        title={r.livres?.disponible === false ? "Aucun exemplaire disponible" : "Convertir en prêt"}
+                        title={r.livres?.disponible !== true ? "Aucun exemplaire disponible" : "Convertir en prêt"}
                       >
                         <ArrowLeftRight className="w-3.5 h-3.5" />
                         Prêt
@@ -373,6 +462,7 @@ export default function Reservations() {
                         disabled={busy || !can("reservations")}
                         onClick={() => setConfirmDelete(r.id)}
                         className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-danger hover:bg-biblio-danger/10 transition-colors"
+                        aria-label={`Annuler la réservation de ${r.livres?.titre || "ce livre"}`}
                         title="Annuler"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -429,7 +519,7 @@ export default function Reservations() {
             message="Êtes-vous sûr de vouloir annuler cette réservation ?"
             danger
             onConfirm={() => handleCancel(confirmDelete)}
-            onCancel={() => !busy && setConfirmDelete(null)}
+            onCancel={() => !writing.current && setConfirmDelete(null)}
           />
         )}
       </AnimatePresence>

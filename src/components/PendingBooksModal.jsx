@@ -4,6 +4,7 @@ import MotionOverlay from "./MotionOverlay";
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, BookOpen, Camera, ChevronLeft, ChevronRight, Copy, ExternalLink, ImageOff, Loader2, PlusCircle, Search, Trash2, X } from "lucide-react";
 import { supabase } from "../lib/supabase";
+import { removePendingBook } from "../lib/pendingRemoval";
 import { useRealtimeTables } from "../lib/realtime";
 import { usePermissions } from "../contexts/usePermissions";
 import ConfirmModal from "./ConfirmModal";
@@ -55,17 +56,24 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
   const [preview, setPreview] = useState(null);
   const [bookToDelete, setBookToDelete] = useState(null);
   const [deletingId, setDeletingId] = useState("");
+  const [preparingId, setPreparingId] = useState("");
+  const [cleanupWarning, setCleanupWarning] = useState("");
+  const mutation = useRef(null);
 
   useRealtimeTables(["bibli_pending_books"], () => setReloadKey(current => current + 1));
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    return () => { document.body.style.overflow = previousOverflow; };
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      mutation.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     const load = async () => {
       setLoading(true);
       setError("");
@@ -73,18 +81,18 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
       const from = (page - 1) * PAGE_SIZE;
       const { data, count, error: queryError } = await supabase
         .from("bibli_pending_books")
-        .select("id, status, isbn, raw_scan, emplacement, titre_suggere, auteur_suggere, notes, cover_path, evidence_path, ocr_text, created_at", { count: "exact" })
+        .select("id, status, isbn, emplacement, titre_suggere, auteur_suggere, notes, cover_path, evidence_path, updated_at, created_at", { count: "exact" })
         .in("status", ["pending", "researching", "ready"])
         .order("created_at", { ascending: false })
         .order("id", { ascending: false })
-        .range(from, from + PAGE_SIZE - 1);
+        .range(from, from + PAGE_SIZE - 1).abortSignal(controller.signal);
       if (!active) return;
       if (queryError?.code === "PGRST103" && page > 1) {
         setPage(page - 1);
         return;
       }
       if (queryError) {
-        setError(queryError.message);
+        setError("Impossible de charger les livres à identifier. Vérifiez la connexion et vos droits.");
         setLoading(false);
         return;
       }
@@ -102,9 +110,9 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
           for (const item of signed || []) {
             if (item.path && item.signedUrl && !item.error) photoUrls.set(item.path, item.signedUrl);
           }
-        } else {
+        } else if ([404, 405, 501].includes(Number(signingError.statusCode || signingError.status))) {
           // Older Storage servers may not support signing several paths at once.
-          for (let i = 0; i < paths.length; i += 4) {
+          for (let i = 0; active && i < paths.length; i += 4) {
             const results = await Promise.all(paths.slice(i, i + 4).map((path) => bucket.createSignedUrl(path, PHOTO_URL_LIFETIME)));
             results.forEach((result, index) => {
               if (result.data?.signedUrl) photoUrls.set(paths[i + index], result.data.signedUrl);
@@ -127,39 +135,46 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
       setLoading(false);
       setError("Chargement impossible. Vérifiez la connexion puis réessayez.");
     });
-    return () => { active = false; };
+    return () => { active = false; controller.abort(); };
   }, [page, reloadKey]);
 
   const prepareAdd = async (book) => {
-    const { data: prepared, error: updateError } = await supabase
-      .from("bibli_pending_books")
-      .update({ status: "researching", updated_at: new Date().toISOString() })
-      .eq("id", book.id)
-      .eq("status", book.status)
-      .select("id");
-    if (updateError) return setError(updateError.message);
-    if (prepared?.[0]?.id !== book.id) return setError("Cette fiche a changé ou vous ne pouvez pas la modifier.");
-    onAdd(book);
+    if (!can("livres_modifier") || mutation.current) return;
+    const controller = new AbortController();
+    mutation.current = controller;
+    setPreparingId(book.id);
+    try {
+      const { data: prepared, error: updateError } = await supabase
+        .from("bibli_pending_books")
+        .update({ status: "researching", updated_at: new Date().toISOString() })
+        .eq("id", book.id)
+        .eq("status", book.status)
+        .eq("updated_at", book.updated_at)
+        .eq("cover_path", book.cover_path)
+        .eq("evidence_path", book.evidence_path)
+        .select("id, status, updated_at").abortSignal(controller.signal).maybeSingle();
+      if (controller.signal.aborted) return;
+      if (updateError || prepared?.id !== book.id) {
+        setError("La fiche a changé ou vous ne pouvez pas la modifier. Actualisez la liste.");
+        return;
+      }
+      onAdd({ ...book, ...prepared });
+    } catch {
+      if (!controller.signal.aborted) setError("Préparation impossible. Vérifiez la connexion puis réessayez.");
+    } finally {
+      mutation.current = null;
+      if (!controller.signal.aborted) setPreparingId("");
+    }
   };
 
   const deleteBook = async () => {
-    if (!can("livres_supprimer") || !bookToDelete || deletingId) return;
+    if (!can("livres_supprimer") || !bookToDelete || mutation.current) return;
+    mutation.current = new AbortController();
     setDeletingId(bookToDelete.id);
     setError("");
     try {
-      const paths = [bookToDelete.cover_path, bookToDelete.evidence_path].filter(Boolean);
-      if (paths.length) {
-        const { error: storageError } = await supabase.storage
-          .from("bibli-pending-books")
-          .remove(paths);
-        if (storageError) throw storageError;
-      }
-      const { data: deleted, error: deleteError } = await supabase
-        .from("bibli_pending_books")
-        .delete()
-        .eq("id", bookToDelete.id).select("id");
-      if (deleteError) throw deleteError;
-      if (deleted?.[0]?.id !== bookToDelete.id) throw new Error("Fiche absente ou autorisation insuffisante.");
+      const warning = await removePendingBook(supabase, bookToDelete);
+      if (warning) setCleanupWarning(warning);
       setBooks((current) => current.filter((book) => book.id !== bookToDelete.id));
       setTotalCount((current) => Math.max(0, current - 1));
       setBookToDelete(null);
@@ -169,6 +184,7 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
       setBookToDelete(null);
       setError(`Suppression impossible : ${deleteError.message}`);
     } finally {
+      mutation.current = null;
       setDeletingId("");
     }
   };
@@ -214,7 +230,7 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
   };
 
   const searchLinks = (book) => {
-    const query = encodeURIComponent(book.isbn || book.titre_suggere || book.raw_scan || "");
+    const query = encodeURIComponent(book.isbn || book.titre_suggere || "");
     if (!query) return [];
     return [
       { label: "Google Books", url: `https://books.google.com/books?q=${query}` },
@@ -235,10 +251,11 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
       <div data-motion-panel className="w-full max-w-4xl rounded-2xl border border-white/10 bg-biblio-card shadow-2xl">
         <div className="relative border-b border-white/10 px-4 py-5 sm:flex sm:items-start sm:justify-between sm:gap-4 sm:px-6">
           <div className="pr-9"><h2 id="pending-books-title" className="flex items-center gap-2 text-lg font-semibold"><BookOpen className="h-5 w-5 shrink-0 text-biblio-accent" /> Livres à identifier</h2><p className="mt-1 text-sm text-biblio-muted">Deux photos privées sont conservées pour chaque livre non reconnu.</p></div>
-          <button type="button" onClick={onCreate} className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-biblio-accent px-3 py-2 text-sm font-medium text-white hover:bg-biblio-accent-hover sm:mr-7 sm:mt-0 sm:w-auto sm:shrink-0"><Camera className="h-4 w-4" /> Ajouter des photos</button>
-          <button type="button" onClick={onClose} className="absolute right-4 top-5 rounded-md p-1 text-biblio-muted hover:text-biblio-danger sm:right-6" aria-label="Fermer"><X className="h-5 w-5" /></button>
+          <button type="button" disabled={Boolean(deletingId || preparingId)} onClick={onCreate} className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-biblio-accent px-3 py-2 text-sm font-medium text-white hover:bg-biblio-accent-hover sm:mr-7 sm:mt-0 sm:w-auto sm:shrink-0"><Camera className="h-4 w-4" /> Ajouter des photos</button>
+          <button type="button" disabled={Boolean(deletingId)} onClick={onClose} className="absolute right-4 top-5 rounded-md p-1 text-biblio-muted hover:text-biblio-danger sm:right-6" aria-label="Fermer"><X className="h-5 w-5" /></button>
         </div>
         <div className="p-4 sm:p-6">
+          {cleanupWarning && <p role="alert" className="mb-4 rounded-lg bg-amber-500/10 p-3 text-sm text-biblio-text">{cleanupWarning}</p>}
           {loading && <div className="flex justify-center py-10"><Loader2 className="h-7 w-7 animate-spin text-biblio-accent" /></div>}
           {error && <p role="alert" className="flex flex-wrap gap-2 rounded-lg bg-biblio-danger/10 p-3 text-sm text-biblio-danger"><AlertCircle className="h-4 w-4 shrink-0" />{error}<button type="button" className="underline" onClick={retryPhotos}>Réessayer</button></p>}
           {!loading && !error && totalCount > 0 && (
@@ -269,9 +286,9 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
                 ))}
               </div>
               <div className="mt-3 flex flex-wrap gap-2">
-                {can("livres_modifier") && <button onClick={() => prepareAdd(book)} className="flex items-center gap-2 rounded-lg bg-biblio-accent px-3 py-2 text-sm text-white"><PlusCircle className="h-4 w-4" /> Préparer l&apos;ajout</button>}
+                {can("livres_modifier") && <button type="button" disabled={Boolean(preparingId || deletingId)} onClick={() => prepareAdd(book)} className="flex items-center gap-2 rounded-lg bg-biblio-accent px-3 py-2 text-sm text-white"><PlusCircle className="h-4 w-4" /> {preparingId === book.id ? "Préparation…" : "Préparer l’ajout"}</button>}
                 {can("livres_supprimer") && (
-                  <button type="button" onClick={() => setBookToDelete(book)} disabled={deletingId === book.id} className="inline-flex items-center gap-2 rounded-lg bg-biblio-danger/15 px-3 py-2 text-sm text-biblio-danger hover:bg-biblio-danger/25 disabled:opacity-50">
+                  <button type="button" onClick={() => setBookToDelete(book)} disabled={Boolean(deletingId || preparingId)} className="inline-flex items-center gap-2 rounded-lg bg-biblio-danger/15 px-3 py-2 text-sm text-biblio-danger hover:bg-biblio-danger/25 disabled:opacity-50">
                     <Trash2 className="h-4 w-4" /> Supprimer
                   </button>
                 )}
@@ -283,11 +300,11 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
       </div>
       <AnimatePresence>
         {preview && (
-          <MotionOverlay className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-4" onClick={() => setPreview(null)}>
+          <MotionOverlay role="dialog" aria-modal="true" aria-labelledby="book-photo-title" className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-4" onClick={() => setPreview(null)}>
             <div data-motion-panel className="relative flex h-full max-h-[92vh] w-full max-w-5xl flex-col" onClick={(event) => event.stopPropagation()}>
               <div className="mb-3 flex items-center justify-between gap-3 text-white">
                 <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold">{preview.book.titre_suggere || "Livre à identifier"}</p>
+                  <p id="book-photo-title" className="truncate text-sm font-semibold">{preview.book.titre_suggere || "Livre à identifier"}</p>
                   <p className="text-xs text-white/70">{preview.photos[preview.index].label} · {preview.index + 1}/{preview.photos.length}</p>
                 </div>
                 <button type="button" onClick={() => setPreview(null)} className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-white text-slate-950 shadow-xl hover:bg-slate-200" aria-label="Fermer la photo agrandie">
@@ -318,7 +335,7 @@ export default function PendingBooksModal({ onClose, onAdd, onCreate }) {
             message="Les deux photos privées et la fiche seront supprimées définitivement."
             danger
             onConfirm={deleteBook}
-            onCancel={() => setBookToDelete(null)}
+            onCancel={() => { if (!deletingId) setBookToDelete(null); }}
           />
         )}
       </AnimatePresence>

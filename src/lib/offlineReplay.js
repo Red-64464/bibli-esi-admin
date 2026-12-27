@@ -2,6 +2,7 @@ import { shelfCode } from "./shelfLocation.js";
 
 const targets = {
   "book:create": { table: "bibli_livres", fields: ["titre", "isbn"] },
+  "book:resolve": { table: "bibli_livres", fields: ["titre", "isbn", "emplacement"] },
   "student:create": { table: "bibli_etudiants", fields: ["numero_etudiant"] },
   "loan:create": { table: "bibli_prets", fields: ["etudiant_id", "livre_id", "date_pret"] },
 };
@@ -18,11 +19,27 @@ export function matchesReplay(action, existing) {
 
 export function cleanPayload({ payload, type }) {
   const row = { ...payload, id: payload.id || crypto.randomUUID() };
-  if (type === "book:create") delete row.nb_pages;
-  if (type === "book:create" || type === "pending-book:create") {
+  const isBook = type === "book:create" || type === "book:resolve";
+  if (isBook) delete row.nb_pages;
+  if (isBook || type === "pending-book:create") {
     row.emplacement = shelfCode(row.emplacement) || row.emplacement;
   }
   return row;
+}
+
+// Les anciennes photos portaient un autre UUID que celui du lecteur.
+// Migrer ensemble le fichier et son lien, uniquement avec le propriétaire vérifié.
+export function prepareLegacyDraft(action, actor) {
+  if (!actor || action.ownerId !== actor) throw new Error("Brouillon d’un autre compte.");
+  const payload = cleanPayload(action);
+  const card = action.files?.card;
+  if (action.type !== "student:create" || !card?.blob) return { ...action, payload };
+  const path = actor + "/" + payload.id + "-recto.jpg";
+  return {
+    ...action,
+    payload: { ...payload, photo_carte_recto_path: path },
+    files: { ...action.files, card: { path, blob: card.blob } },
+  };
 }
 
 export function transientWriteFailure(error, online) {

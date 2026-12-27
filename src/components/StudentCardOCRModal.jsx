@@ -2,7 +2,10 @@ import PropTypes from "prop-types";
 import MotionOverlay from "./MotionOverlay";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BrowserMultiFormatReader } from "@zxing/browser";
-import { createWorker, PSM } from "tesseract.js";
+import { PSM } from "tesseract.js";
+import { useAuth } from "../contexts/useAuth";
+import { pinnedClient } from "../lib/draftSession";
+import { createLocalWorker } from "../lib/ocr";
 import {
   AlertCircle,
   Check,
@@ -14,7 +17,6 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { supabase } from "../lib/supabase";
 import { compressImage, validateImageFile } from "../lib/images";
 import { enqueueOfflineAction, shouldQueueWriteError } from "../lib/offlineQueue";
 
@@ -103,6 +105,7 @@ async function readQRCode(file) {
 }
 
 export default function StudentCardOCRModal({ onClose, onComplete }) {
+  const { session } = useAuth();
   const [files, setFiles] = useState({ recto: null });
   const [previews, setPreviews] = useState({ recto: "" });
   const [fields, setFields] = useState({ numero_etudiant: "" });
@@ -136,7 +139,7 @@ export default function StudentCardOCRModal({ onClose, onComplete }) {
     setProgress("Lecture OCR locale…");
     let worker;
     try {
-      worker = await createWorker("fra+eng", 1, { logger: (message) => {
+      worker = await createLocalWorker({ logger: (message) => {
         if (message.status === "recognizing text") setProgress(`OCR en cours… ${Math.round((message.progress || 0) * 100)} %`);
       }});
       await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
@@ -159,59 +162,43 @@ export default function StudentCardOCRModal({ onClose, onComplete }) {
     if (!fields.numero_etudiant.trim()) return setError("Le numéro étudiant doit être confirmé.");
     setSaving(true);
     setError("");
-    const uploaded = [];
+    const identity = { ownerId: session?.id, generation: session?.generation };
+    const id = crypto.randomUUID();
+    const path = identity.ownerId + "/" + id + "-recto.jpg";
+    const payload = {
+      id,
+      nom: fields.numero_etudiant.trim(),
+      prenom: "Étudiant",
+      numero_etudiant: fields.numero_etudiant.trim(),
+      email: buildStudentEmail(fields.numero_etudiant),
+      photo_carte_recto_path: path,
+    };
+    let blob, client, uploaded = false;
     try {
-      const userId = (await supabase.auth.getUser()).data.user?.id || "admin";
-      const paths = {};
       const prepared = await prepareImage(files.recto);
       const preparedFile = prepared
         ? new File([prepared], "student-card-recto.jpg", { type: "image/jpeg" })
         : files.recto;
-      const blob = await compressImage(preparedFile, {
+      blob = await compressImage(preparedFile, {
         maxInputSizeMb: 8,
         maxSizeMB: 0.8,
         maxWidthOrHeight: 1600,
       });
-      const path = `${userId}/${crypto.randomUUID()}-recto.jpg`;
-        const { error: uploadError } = await supabase.storage.from("bibli-student-cards").upload(path, blob, {
-          contentType: "image/jpeg", upsert: false,
-        });
-        if (uploadError) throw uploadError;
-      uploaded.push(path);
-      paths.recto = path;
-      const payload = {
-        nom: fields.numero_etudiant.trim(),
-        prenom: "Étudiant",
-        numero_etudiant: fields.numero_etudiant.trim(),
-        email: buildStudentEmail(fields.numero_etudiant),
-        photo_carte_recto_path: paths.recto,
-      };
-      const { data, error: insertError } = await supabase.from("bibli_etudiants").insert(payload).select().single();
+      client = await pinnedClient(identity);
+      const { error: uploadError } = await client.storage.from("bibli-student-cards").upload(path, blob, {
+        contentType: "image/jpeg", upsert: false, cacheControl: "0",
+      });
+      if (uploadError) throw uploadError;
+      uploaded = true;
+      const { data, error: insertError } = await client.from("bibli_etudiants").insert(payload).select().single();
       if (insertError) throw insertError;
       onComplete(data);
       onClose();
     } catch (err) {
-      if (shouldQueueWriteError(err)) {
+      if (blob && shouldQueueWriteError(err)) {
         try {
-          const userId = "offline";
-          const prepared = await prepareImage(files.recto);
-          const preparedFile = prepared
-            ? new File([prepared], "student-card-recto.jpg", { type: "image/jpeg" })
-            : files.recto;
-          const blob = await compressImage(preparedFile, {
-            maxInputSizeMb: 8,
-            maxSizeMB: 0.8,
-            maxWidthOrHeight: 1600,
-          });
-          const path = `${userId}/${crypto.randomUUID()}-recto.jpg`;
-          const payload = {
-            nom: fields.numero_etudiant.trim(),
-            prenom: "Étudiant",
-            numero_etudiant: fields.numero_etudiant.trim(),
-            email: buildStudentEmail(fields.numero_etudiant),
-            photo_carte_recto_path: path,
-          };
           await enqueueOfflineAction({
+            ...identity,
             type: "student:create",
             label: `Étudiant : ${fields.numero_etudiant.trim()}`,
             payload,
@@ -225,7 +212,7 @@ export default function StudentCardOCRModal({ onClose, onComplete }) {
           return;
         }
       }
-      if (uploaded.length) await supabase.storage.from("bibli-student-cards").remove(uploaded);
+      if (uploaded) await client.storage.from("bibli-student-cards").remove([path]).catch(() => {});
       setError(`Enregistrement impossible : ${err.message}`);
     } finally {
       setSaving(false);

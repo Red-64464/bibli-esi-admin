@@ -37,7 +37,7 @@ export default function Login() {
           {/* Logo */}
           <div className="flex flex-col items-center gap-3">
             <img
-              src={theme === "light" ? "/images/brand/logo-light.png" : "/images/brand/logo-dark.png"}
+              src={theme === "light" ? "/images/brand/logo-light-156.webp" : "/images/brand/logo-dark-156.webp"}
               alt="Bibl'ESI"
               className="h-16 w-auto object-contain"
             />

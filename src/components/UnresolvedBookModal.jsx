@@ -2,7 +2,8 @@ import PropTypes from "prop-types";
 import MotionOverlay from "./MotionOverlay";
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Camera, FileText, ImagePlus, Loader2, X } from "lucide-react";
-import { supabase } from "../lib/supabase";
+import { pinnedClient } from "../lib/draftSession";
+import { useAuth } from "../contexts/useAuth";
 import { compressImage, imageExtension, validateImageFile } from "../lib/images";
 import { normalizeISBN } from "../lib/validation";
 import { enqueueOfflineAction, shouldQueueWriteError } from "../lib/offlineQueue";
@@ -54,6 +55,7 @@ function validateFile(file) {
 }
 
 export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued }) {
+  const { session } = useAuth();
   const [cover, setCover] = useState(null);
   const [evidence, setEvidence] = useState(null);
   const [shelfNumber, setShelfNumber] = useState("");
@@ -65,17 +67,20 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
   const [processingAi, setProcessingAi] = useState(false);
   const [processingOcr, setProcessingOcr] = useState(false);
   const [saving, setSaving] = useState(false);
+  const busy = useRef(false);
   const [error, setError] = useState("");
 
   const runOcr = async () => {
+    if (busy.current) return;
     const validation = validateFile(cover) || validateFile(evidence);
     if (validation) return setError("Ajoutez d'abord la photo du dos, du code ou de la page de titre.");
     let worker;
+    busy.current = true;
     setProcessingOcr(true);
     setError("");
     try {
-      const { createWorker } = await import("tesseract.js");
-      worker = await createWorker(["fra", "eng"]);
+      const { createLocalWorker } = await import("../lib/ocr");
+      worker = await createLocalWorker();
       const pages = [await worker.recognize(cover), await worker.recognize(evidence)];
       const text = pages.map((page) => page.data.text.trim()).filter(Boolean).join("\n\n").slice(0, 6000);
       setOcrText(text);
@@ -83,12 +88,15 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
       setError("L'analyse du texte n'a pas pu aboutir. Les photos peuvent quand même être envoyées.");
     } finally {
       await worker?.terminate().catch(() => undefined);
+      busy.current = false;
       setProcessingOcr(false);
     }
   };
 
   const readPhotosWithAi = async () => {
+    if (busy.current) return;
     if (validateFile(cover) || validateFile(evidence)) return setError("Ajoutez les deux photos avant de lancer la lecture IA.");
+    busy.current = true;
     setProcessingAi(true); setError("");
     try {
       const toDataUrl = (blob) => new Promise((resolve, reject) => {
@@ -98,7 +106,8 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
         reader.readAsDataURL(blob);
       });
       const images = await Promise.all([cover, evidence].map(async (file) => toDataUrl(await compressImage(file, { maxInputSizeMb: 8, maxSizeMB: 0.8, maxWidthOrHeight: 1600 }))));
-      const { data, error: lookupError } = await supabase.functions.invoke("bibli-book-lookup", { body: { mode: "photo", images } });
+      const client = await pinnedClient({ ownerId: session?.id, generation: session?.generation });
+      const { data, error: lookupError } = await client.functions.invoke("bibli-book-lookup", { body: { mode: "photo", images } });
       if (lookupError) {
         const details = await lookupError.context?.json?.().catch(() => null);
         throw new Error(details?.error || "Lecture IA indisponible.");
@@ -108,27 +117,26 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
       if (!data?.suggestion?.titre && !data?.suggestion?.auteur) setError("L’IA n’a pas pu lire de titre ou d’auteur. Les photos peuvent quand même être enregistrées.");
     } catch (err) {
       setError(err.message || "Lecture IA indisponible. Vous pouvez conserver les photos.");
-    } finally { setProcessingAi(false); }
+    } finally { busy.current = false; setProcessingAi(false); }
   };
 
   const save = async (event) => {
     event.preventDefault();
-    if (saving || processingOcr || processingAi) return;
+    if (busy.current || saving || processingOcr || processingAi) return;
     if (!shelfNumber || !shelfLetter) {
       setError("Choisissez un chiffre de 1 à 5 et une lettre de A à E pour l’emplacement.");
       return;
     }
     const fileError = validateFile(cover) || validateFile(evidence);
     if (fileError) return setError(fileError);
+    busy.current = true;
     setSaving(true);
     setError("");
     // Garder le même identifiant si une panne survient après l'envoi d'une photo.
     const id = crypto.randomUUID();
     let compressedCover, compressedEvidence;
     try {
-      const { data: authData, error: authError } = await supabase.auth.getUser();
-      if (authError) throw authError;
-      if (!authData.user) throw new Error("Votre session a expiré. Reconnectez-vous.");
+      const client = await pinnedClient({ ownerId: session?.id, generation: session?.generation });
       compressedCover ??= await compressImage(cover, { maxInputSizeMb: 8, maxSizeMB: 0.9, maxWidthOrHeight: 1600 });
       compressedEvidence ??= await compressImage(evidence, { maxInputSizeMb: 8, maxSizeMB: 0.9, maxWidthOrHeight: 1600 });
       const coverPath = `${id}/cover.${imageExtension(compressedCover)}`;
@@ -147,15 +155,15 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
         ocr_data: ocrText ? { language: ["fra", "eng"], source: "client" } : {},
         lookup_sources: ["Google Books", "Open Library", "BnF"],
         last_lookup_at: new Date().toISOString(),
-        created_by: authData.user.id,
+        created_by: session.id,
       };
-      const bucket = supabase.storage.from("bibli-pending-books");
+      const bucket = client.storage.from("bibli-pending-books");
       const [coverUpload, evidenceUpload] = await Promise.all([
-        bucket.upload(coverPath, compressedCover, { upsert: false, contentType: compressedCover.type || "image/jpeg", cacheControl: "86400" }),
-        bucket.upload(evidencePath, compressedEvidence, { upsert: false, contentType: compressedEvidence.type || "image/jpeg", cacheControl: "86400" }),
+        bucket.upload(coverPath, compressedCover, { upsert: false, contentType: compressedCover.type || "image/jpeg", cacheControl: "0" }),
+        bucket.upload(evidencePath, compressedEvidence, { upsert: false, contentType: compressedEvidence.type || "image/jpeg", cacheControl: "0" }),
       ]);
       if (coverUpload.error || evidenceUpload.error) throw new Error(coverUpload.error?.message || evidenceUpload.error?.message);
-      const { error: insertError } = await supabase.from("bibli_pending_books").insert(payload);
+      const { error: insertError } = await client.from("bibli_pending_books").insert(payload);
       if (insertError) throw insertError;
       onQueued?.();
       onClose();
@@ -167,6 +175,7 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
           const coverPath = `${id}/cover.${imageExtension(compressedCover)}`;
           const evidencePath = `${id}/evidence.${imageExtension(compressedEvidence)}`;
           await enqueueOfflineAction({
+            ownerId: session?.id, generation: session?.generation,
             type: "pending-book:create",
             label: `Livre à identifier : ${rawScan || `${shelfNumber}${shelfLetter}`}`,
             payload: {
@@ -200,12 +209,20 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
       }
       setError(`Envoi impossible : ${err.message || "erreur inconnue"}`);
     } finally {
+      busy.current = false;
       setSaving(false);
     }
   };
 
   return (
-    <MotionOverlay role="dialog" aria-modal="true" aria-label="Livre à identifier" className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-4 py-8">
+    <MotionOverlay role="dialog" aria-modal="true" aria-label="Livre à identifier"
+      onKeyDown={event => {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing && !saving) {
+          event.stopPropagation();
+          onClose();
+        }
+      }}
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-4 py-8">
       <form data-motion-panel onSubmit={save} className="w-full max-w-2xl rounded-2xl border border-white/10 bg-biblio-card shadow-2xl">
         <div className="flex items-start justify-between gap-4 border-b border-white/10 px-6 py-5">
           <div>
@@ -218,8 +235,8 @@ export default function UnresolvedBookModal({ rawScan = "", onClose, onQueued })
           {rawScan && <p className="rounded-lg bg-white/5 p-3 font-mono text-xs text-biblio-muted">ISBN / code scanné (rempli automatiquement) : {rawScan}</p>}
           {error && <p role="alert" className="flex gap-2 rounded-lg bg-biblio-danger/10 p-3 text-sm text-biblio-danger"><AlertCircle className="h-4 w-4 shrink-0" />{error}</p>}
           <div className="grid gap-5 sm:grid-cols-2">
-            <PhotoField label="1. Recto : couverture du livre" help="Cadrez toute la couverture, nette et bien éclairée." file={cover} onChange={(file) => { setCover(file); setOcrText(""); setError(""); }} />
-            <PhotoField label="2. Verso : dos du livre" help="Photographiez le dos avec son ISBN ; si besoin, utilisez la page de titre." file={evidence} onChange={(file) => { setEvidence(file); setOcrText(""); setError(""); }} />
+            <PhotoField label="1. Recto : couverture du livre" help="Cadrez toute la couverture, nette et bien éclairée." file={cover} onChange={(file) => { setCover(file); setSuggestedTitle(""); setSuggestedAuthor(""); setOcrText(""); setError(""); }} />
+            <PhotoField label="2. Verso : dos du livre" help="Photographiez le dos avec son ISBN ; si besoin, utilisez la page de titre." file={evidence} onChange={(file) => { setEvidence(file); setSuggestedTitle(""); setSuggestedAuthor(""); setOcrText(""); setError(""); }} />
           </div>
           <div className="space-y-3 rounded-lg border border-white/10 p-3">
             <button type="button" disabled={processingAi || !cover || !evidence} onClick={readPhotosWithAi} className="flex items-center gap-2 text-sm text-biblio-accent disabled:opacity-50">{processingAi && <Loader2 className="h-4 w-4 animate-spin" />}{processingAi ? "Lecture IA en cours…" : "Proposer le titre et l’auteur avec l’IA"}</button>

@@ -10,12 +10,7 @@ import {
 import { logActivity } from "../lib/activityLog";
 import { useRealtimeTables } from "../lib/realtime";
 import { useAuth } from "../contexts/useAuth";
-import {
-  sendEmail,
-  buildLoanConfirmationEmail,
-  buildReminderEmail,
-  normalizeNotificationRecipient,
-} from "../lib/email";
+import { sendNotificationTest } from "../lib/email";
 import ConfirmModal from "../components/ConfirmModal";
 import {
   Settings,
@@ -106,13 +101,6 @@ const SETTINGS_LABELS = {
   library_is_closed: "Fermeture exceptionnelle",
 };
 
-function formatSettingVal(key, val) {
-  if (val === "true") return "Oui";
-  if (val === "false") return "Non";
-  if (key === "library_hours") return "(voir horaires)";
-  return val || "(vide)";
-}
-
 const JOURS = [
   { key: "lundi", label: "Lundi" },
   { key: "mardi", label: "Mardi" },
@@ -147,6 +135,8 @@ export default function Parametres() {
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const [showConfirmReset, setShowConfirmReset] = useState(false);
+  const confirmedTest = useRef(null);
+  const testing = useRef(false);
   const [testEmail, setTestEmail] = useState("");
   const [testingNotifications, setTestingNotifications] = useState(false);
   const [testSent, setTestSent] = useState(false);
@@ -176,11 +166,13 @@ export default function Parametres() {
   useRealtimeTables(["bibli_settings"], readSettings);
 
   const set = (key, value) => {
+    setSaved(false);
     setDirty(true);
     setForm((prev) => ({ ...prev, [key]: value }));
   };
 
   const setHour = (jour, field, value) => {
+    setSaved(false);
     setDirty(true);
     setHours((prev) => ({
       ...prev,
@@ -189,6 +181,7 @@ export default function Parametres() {
   };
 
   const applyHoursPreset = (preset) => {
+    setSaved(false);
     setDirty(true);
     setHours((prev) => {
       const next = { ...prev };
@@ -207,6 +200,7 @@ export default function Parametres() {
       return;
     }
     setError("");
+    setSaved(false);
     setDirty(true);
     setHours((prev) => {
       const next = { ...prev };
@@ -246,8 +240,10 @@ export default function Parametres() {
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (saving) return;
     try {
       setSaving(true);
+      setSaved(false);
       setError("");
       const validationError = validateSettings();
       if (validationError) {
@@ -268,13 +264,8 @@ export default function Parametres() {
       await saveSettings(Object.fromEntries(changed.map(key => [key, payload[key]])));
       let description = "Paramètres de la bibliothèque mis à jour";
       if (changed.length > 0) {
-        const details = changed.map((k) => {
-          if (k === "library_hours") return "Horaires d'ouverture";
-          const label = SETTINGS_LABELS[k] || k;
-          const from = formatSettingVal(k, orig[k]);
-          const to = formatSettingVal(k, form[k]);
-          return `${label} : ${from} → ${to}`;
-        });
+        // Les valeurs libres (e-mail, URL, message) ne doivent pas entrer dans le journal.
+        const details = changed.map((k) => SETTINGS_LABELS[k] || k);
         description = `Paramètres modifiés — ${details.join(" | ")}`;
       }
       const latest = await getSettings().catch(() => payload);
@@ -300,6 +291,7 @@ export default function Parametres() {
   const handleReset = async () => {
     try {
       setSaving(true);
+      setSaved(false);
       setError("");
       await saveSettings(SETTING_DEFAULTS);
       setForm({ ...SETTING_DEFAULTS });
@@ -322,60 +314,24 @@ export default function Parametres() {
   };
 
   const handleTestNotifications = async () => {
-    const email = normalizeNotificationRecipient(testEmail);
-    if (!email) {
-      setError("Indiquez une adresse e-mail pour le test.");
-      return;
-    }
-
-    const today = new Date().toISOString().slice(0, 10);
-    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000)
-      .toISOString()
-      .slice(0, 10);
-    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000)
-      .toISOString()
-      .slice(0, 10);
-
-    const confirmation = buildLoanConfirmationEmail({
-      prenom: "Test",
-      nom: "Notification",
-      titre: "Livre de test Bibl'ESI",
-      datePret: today,
-      dateRetour: tomorrow,
-    });
-    const reminder = buildReminderEmail({
-      prenom: "Test",
-      nom: "Notification",
-      titre: "Livre de test Bibl'ESI",
-      dateRetour: yesterday,
-    });
-
+    if (testing.current || testingNotifications) return;
+    testing.current = true;
     try {
       setTestingNotifications(true);
       setTestSent(false);
       setTestError("");
-      setError("");
-      await sendEmail({
-        to: email,
-        toName: "Test Notification",
-        ...confirmation,
-      });
-      await sendEmail({
-        to: email,
-        toName: "Test Notification",
-        ...reminder,
-      });
+      setSaved(false);
+      await sendNotificationTest(testEmail, confirmedTest);
       await logActivity({
         action_type: "notifications_test",
-        description: `Test notifications envoyé vers ${email}`,
+        description: "Deux e-mails de test envoyés",
         user_info: session?.username || "",
       });
       setTestSent(true);
-      setSaved(true);
-      setTimeout(() => setSaved(false), 3000);
     } catch (err) {
-      setTestError("Test notification impossible : " + err.message);
+      setTestError(err.message);
     } finally {
+      testing.current = false;
       setTestingNotifications(false);
     }
   };
@@ -396,7 +352,8 @@ export default function Parametres() {
   }
 
   return (
-    <form onSubmit={handleSave} className="space-y-6 max-w-2xl mx-auto">
+    <form onSubmit={handleSave} className="max-w-2xl mx-auto">
+      <fieldset disabled={saving} aria-busy={saving} className="min-w-0 space-y-6">
       {/* En-tête */}
       <div>
         <h1 className="text-2xl sm:text-3xl font-bold flex items-center gap-3">
@@ -556,7 +513,9 @@ export default function Parametres() {
           </div>
           <Field label="Adresse e-mail ou matricule de test">
             <input
-              type="email"
+              type="text"
+              inputMode="email"
+              disabled={testingNotifications}
               value={testEmail}
               onChange={(e) => {
                 setTestEmail(e.target.value);
@@ -569,13 +528,13 @@ export default function Parametres() {
             />
           </Field>
           {testSent && (
-            <div className="bg-biblio-success/10 text-biblio-success p-3 rounded-lg text-xs flex items-center gap-2">
+            <div role="status" className="bg-biblio-success/10 text-biblio-success p-3 rounded-lg text-xs flex items-center gap-2">
               <CheckCircle className="w-4 h-4 shrink-0" />
               Les deux e-mails de test ont été envoyés.
             </div>
           )}
           {testError && (
-            <div className="bg-biblio-danger/10 text-biblio-danger p-3 rounded-lg text-xs flex items-start gap-2">
+            <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-3 rounded-lg text-xs flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{testError}</span>
             </div>
@@ -768,6 +727,7 @@ export default function Parametres() {
         )}
       </div>
 
+      </fieldset>
       <AnimatePresence>
         {showConfirmReset && (
           <ConfirmModal

@@ -1,3 +1,4 @@
+import { useToast } from "../contexts/useToast";
 import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
@@ -7,7 +8,7 @@ import Papa from "papaparse";
 import { supabase } from "../lib/supabase";
 import { logActivity } from "../lib/activityLog";
 import { useAuth } from "../contexts/useAuth";
-import { useDebounce } from "../lib/utils";
+import { useDebounce, formatDate, getPretStatut } from "../lib/utils";
 import {
   BookOpen,
   Loader2,
@@ -21,6 +22,7 @@ import {
   PlusCircle,
   Camera,
   QrCode,
+  History,
   LayoutGrid,
   List,
   Upload,
@@ -49,9 +51,14 @@ import { printLabels } from "../lib/print";
 import { compressImage, imageExtension, validateImageFile } from "../lib/images";
 import { usePermissions } from "../contexts/usePermissions";
 import { readAllRows } from "../lib/readAllRows";
+import { parseBookScan, readScannedBook } from "../lib/bookScan";
+import { pendingReference, resolvePendingBook } from "../lib/pendingRemoval";
+import { pinnedClient } from "../lib/draftSession";
 import { formatShelfLocation, shelfCode } from "../lib/shelfLocation";
 import { bookSchema, externalBookSchema, parseOrMessage, isbnVariants, normalizeISBN } from "../lib/validation";
 import { enqueueOfflineAction, shouldQueueWriteError } from "../lib/offlineQueue";
+
+const PRET_LABELS = { en_cours: "En cours", en_retard: "En retard", retourné: "Rendu", perdu: "Perdu" };
 
 const STATUTS_LIVRE = [
   { value: "disponible", label: "Disponible" },
@@ -111,6 +118,7 @@ const emptyManualForm = {
 
 const PAGE_SIZE_GRID = 24;
 const PAGE_SIZE_LIST = 50;
+const HISTORY_PAGE_SIZE = 25;
 
 const TRI_OPTIONS = [
   { value: "date_ajout", label: "Date ajout" },
@@ -165,11 +173,12 @@ function ImageUploadZone({
           </span>
           <input
             type="file"
-            accept="image/*"
+            accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
             className="sr-only"
             onChange={(e) => {
               const file = e.target.files[0];
               if (file) onFileChange(file);
+              e.target.value = "";
             }}
           />
         </label>
@@ -209,12 +218,14 @@ function Field({ label, children, col2 = false }) {
 }
 
 export default function Livres() {
+  const toast = useToast();
   const { session } = useAuth();
   const navigate = useNavigate();
   const { can } = usePermissions();
   const canAdd = can("livres_ajouter");
   const canEdit = can("livres_modifier");
   const canDelete = can("livres_supprimer");
+  const canSeeLoans = can("prets_voir");
 
   const [livres, setLivres] = useState([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -226,7 +237,7 @@ export default function Livres() {
   const [shelves, setShelves] = useState(null);
   const [shelvesError, setShelvesError] = useState(false);
   const activeShelf = shelves?.find(({ shelf }) => shelf === filtreEtagere);
-  const bookRequest = useRef(0);
+  const bookRequest = useRef(null);
   const shelfRequest = useRef(0);
   const [catalogueError, setCatalogueError] = useState("");
 
@@ -244,6 +255,10 @@ export default function Livres() {
 
   // Borrow counts
   const [borrowCounts, setBorrowCounts] = useState({});
+  const borrowRequest = useRef(null);
+  const pendingRequest = useRef(0);
+  const categoriesRequest = useRef(0);
+  const visibleBookIds = livres.map(livre => livre.id).join(",");
 
   // Edit modal
   const [editLivre, setEditLivre] = useState(null);
@@ -252,11 +267,15 @@ export default function Livres() {
   const [editImageFile, setEditImageFile] = useState(null);
   const [editImagePreview, setEditImagePreview] = useState(null);
   const [editImagePreviewError, setEditImagePreviewError] = useState(false);
+  const previewUrl = useDebounce(editForm.couverture_url, 350);
+  const editCover = editImagePreview || (editLivre && previewUrl && previewUrl === editForm.couverture_url
+    ? bookSchema.shape.couverture_url.safeParse(previewUrl).data : null);
 
   // Manual add modal
   const [showManualForm, setShowManualForm] = useState(false);
   const [manualForm, setManualForm] = useState(emptyManualForm);
   const [manualLoading, setManualLoading] = useState(false);
+  const bookWrite = useRef(false);
   const [manualImageFile, setManualImageFile] = useState(null);
   const [manualImagePreview, setManualImagePreview] = useState(null);
   const [manualCustomCategory, setManualCustomCategory] = useState("");
@@ -265,6 +284,12 @@ export default function Livres() {
 
   // History modal
   const [historique, setHistorique] = useState(null);
+  const historyRequest = useRef(null);
+  useEffect(() => () => {
+    bookRequest.current?.abort();
+    borrowRequest.current?.abort();
+    historyRequest.current?.abort();
+  }, []);
 
   // Camera scanner
   const [showCameraScanner, setShowCameraScanner] = useState(false);
@@ -286,7 +311,7 @@ export default function Livres() {
   const [showExportModal, setShowExportModal] = useState(false);
 
   // Confirm delete modal
-  const [confirmDelete, setConfirmDelete] = useState(null); // livre id
+  const [confirmDelete, setConfirmDelete] = useState(null);
 
   // CSV Import modal
   const [showImportModal, setShowImportModal] = useState(false);
@@ -294,113 +319,84 @@ export default function Livres() {
   const [importLoading, setImportLoading] = useState(false);
   const [importSuccess, setImportSuccess] = useState(null); // { inserted, skipped }
 
-  // Bulk selection
-  const [selectedIds, setSelectedIds] = useState(new Set());
+  // Figer la version à la sélection. Un rafraîchissement ne doit pas valider une autre version.
+  const [selectedIds, setSelectedIds] = useState(new Map());
   const [bulkLoading, setBulkLoading] = useState(false);
   const [confirmBulk, setConfirmBulk] = useState(false);
 
-  // L’impression, le statut et la suppression ne concernent que les lignes visibles.
   useEffect(() => {
-    setSelectedIds(new Set());
+    setSelectedIds(new Map());
     setConfirmBulk(false);
   }, [page, vue, tri, filtreStatut, filtreCategorie, filtreEtagere, recherche]);
 
-  const toggleSelect = (id) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+  useEffect(() => {
+    if (bulkLoading || !selectedIds.size) return;
+    const versions = new Map(livres.map(book => [book.id, book.updated_at]));
+    if ([...selectedIds].some(([id, version]) => versions.get(id) !== version)) {
+      setSelectedIds(new Map());
+      setConfirmBulk(false);
+      setError("Une fiche sélectionnée a changé. Vérifiez le catalogue, puis refaites votre sélection.");
+    }
+  }, [livres, selectedIds, bulkLoading]);
+
+  const toggleSelect = livre => {
+    setSelectedIds(previous => {
+      const next = new Map(previous);
+      if (next.has(livre.id)) next.delete(livre.id);
+      else next.set(livre.id, livre.updated_at);
       return next;
     });
   };
 
   const toggleSelectAll = () => {
-    if (selectedIds.size === livres.length) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(livres.map((l) => l.id)));
-    }
+    setSelectedIds(selectedIds.size === livres.length ? new Map() :
+      new Map(livres.map(livre => [livre.id, livre.updated_at])));
   };
 
-  const handleBulkDelete = async () => {
-    setConfirmBulk(false);
-    if (!selectedIds.size || bulkLoading || !canDelete) return;
+  const applySelection = async (operation, nextStatus = null) => {
+    const remove = operation === "delete";
+    if (!selectedIds.size || bulkLoading || !(remove ? canDelete : canEdit)) return;
     setBulkLoading(true);
+    setError("");
     try {
-      const ids = [...selectedIds];
-      const { data: modified, error: err } = await supabase
-        .from("bibli_livres")
-        .delete()
-        .in("id", ids)
-        .select("id");
+      const entries = Array.from(selectedIds, ([id, updated_at]) => ({ id, updated_at }));
+      if (entries.some(item => !item.updated_at)) throw new Error("Actualisez le catalogue avant de modifier ces fiches.");
+      const { data: count, error: err } = await supabase.rpc("bibli_apply_book_batch", {
+        entries, operation, next_status: nextStatus,
+      });
       if (err) throw err;
-      if (modified?.length !== ids.length) {
-        setSelectedIds(new Set());
-        await fetchLivres();
-        throw new Error("Certaines fiches ont changé ou vos droits sont insuffisants. Vérifiez le catalogue.");
-      }
+      if (count !== entries.length) throw new Error("Nombre de modifications non confirmé. Vérifiez le catalogue.");
       await logActivity({
-        action_type: "livres_suppression_masse",
-        description: `${ids.length} livre(s) supprimé(s) en masse`,
+        action_type: remove ? "livres_suppression_masse" : "livres_statut_masse",
+        description: remove ? `${count} livre(s) supprimé(s) en masse` : `${count} livre(s) → statut "${nextStatus}"`,
         user_info: session?.username || "",
       });
-      setSelectedIds(new Set());
-      await fetchLivres();
+      setSelectedIds(new Map());
     } catch (err) {
-      setError("Erreur suppression en masse : " + err.message);
+      setError("Opération sur la sélection interrompue. " + err.message);
     } finally {
-      setBulkLoading(false);
-    }
-  };
-
-  const handleBulkStatusChange = async (newStatut) => {
-    if (!selectedIds.size || bulkLoading || !canEdit) return;
-    setBulkLoading(true);
-    try {
-      const ids = [...selectedIds];
-      const { data: modified, error: err } = await supabase
-        .from("bibli_livres")
-        .update({
-          statut: newStatut,
-          disponible: newStatut === "disponible",
-        })
-        .in("id", ids)
-        .select("id");
-      if (err) throw err;
-      if (modified?.length !== ids.length) {
-        setSelectedIds(new Set());
-        await fetchLivres();
-        throw new Error("Certaines fiches ont changé ou vos droits sont insuffisants. Vérifiez le catalogue.");
-      }
-      await logActivity({
-        action_type: "livres_statut_masse",
-        description: `${ids.length} livre(s) → statut "${newStatut}"`,
-        user_info: session?.username || "",
-      });
-      setSelectedIds(new Set());
-      await fetchLivres();
-    } catch (err) {
-      setError("Erreur changement statut en masse : " + err.message);
-    } finally {
+      setConfirmBulk(false);
+      await Promise.all([fetchLivres(), ...(remove ? [fetchShelves()] : [])]);
       setBulkLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchBorrowCounts();
-    fetchPendingCount();
     fetchCategories();
     fetchShelves();
   }, []);
 
-  useRealtimeTables(["bibli_livres", "bibli_categories", "bibli_prets", "bibli_pending_books"], (changed) => {
-    if (changed.has("bibli_livres")) {
-      fetchLivres(true);
-      fetchShelves();
-    }
-    if (changed.has("bibli_prets")) fetchBorrowCounts();
-    if (changed.has("bibli_pending_books")) fetchPendingCount();
-    if (changed.has("bibli_categories")) fetchCategories();
+  useRealtimeTables([
+    "bibli_livres", "bibli_categories",
+    ...(canSeeLoans ? ["bibli_prets"] : []),
+    ...(canAdd ? ["bibli_pending_books"] : []),
+  ], (changed) => {
+    const requests = [];
+    if (changed.has("bibli_livres")) requests.push(fetchLivres(true), fetchShelves());
+    if (changed.has("bibli_prets")) requests.push(fetchBorrowCounts());
+    if (changed.has("bibli_pending_books")) requests.push(fetchPendingCount());
+    if (changed.has("bibli_categories")) requests.push(fetchCategories());
+    return Promise.all(requests);
   });
 
   // Reset page when filters/search/view change
@@ -409,7 +405,9 @@ export default function Livres() {
   }, [recherche, filtreStatut, filtreCategorie, filtreEtagere, vue, tri]);
 
   const fetchLivres = useCallback(async (background = false) => {
-    const request = ++bookRequest.current;
+    bookRequest.current?.abort();
+    const request = new AbortController();
+    bookRequest.current = request;
     try {
       if (!background) setLoading(true);
       const pageSize = vue === "grille" ? PAGE_SIZE_GRID : PAGE_SIZE_LIST;
@@ -461,54 +459,64 @@ export default function Livres() {
           query = query.order("date_ajout", { ascending: false });
       }
 
-      query = query.order("id").range(from, to);
+      query = query.order("id").range(from, to).abortSignal(request.signal);
 
       const { data, error: err, count } = await query;
-      if (request !== bookRequest.current) return;
+      if (request.signal.aborted) return;
       if (page > 1 && (err?.code === "PGRST103" || (!err && !data?.length))) {
         setPage(Math.max(1, Math.min(page - 1, Math.ceil((count || 0) / pageSize))));
         return;
       }
       if (err) throw err;
-      const visibleIds = new Set((data || []).map(row => row.id));
-      setSelectedIds(prev => prev.size ? new Set([...prev].filter(id => visibleIds.has(id))) : prev);
       setCatalogueError("");
       setLivres(data || []);
       setTotalCount(count || 0);
     } catch (err) {
-      if (request === bookRequest.current) {
+      if (!request.signal.aborted) {
         setCatalogueError("Impossible de charger les livres. " + err.message);
-        setSelectedIds(new Set());
+        setSelectedIds(new Map());
         setConfirmBulk(false);
         if (!background) { setLivres([]); setTotalCount(0); }
       }
     } finally {
-      if (request === bookRequest.current) setLoading(false);
+      if (!request.signal.aborted) setLoading(false);
     }
   }, [recherche, filtreStatut, filtreCategorie, activeShelf, vue, tri, page]);
 
   useEffect(() => { fetchLivres(); }, [fetchLivres]);
 
-  const fetchBorrowCounts = async () => {
+  const fetchBorrowCounts = useCallback(async () => {
+    borrowRequest.current?.abort();
+    if (!canSeeLoans || !visibleBookIds) return;
+    const request = new AbortController();
+    borrowRequest.current = request;
     try {
-      const data = await readAllRows(() => supabase.from("bibli_prets").select("id, livre_id", { count: "exact" }));
-      const counts = {};
-      (data || []).forEach((p) => {
-        counts[p.livre_id] = (counts[p.livre_id] || 0) + 1;
-      });
+      const ids = visibleBookIds.split(",");
+      const rows = await readAllRows(() => supabase.from("bibli_prets")
+        .select("id, livre_id", { count: "exact" })
+        .in("livre_id", ids).abortSignal(request.signal));
+      if (request.signal.aborted) return;
+      const counts = Object.fromEntries(ids.map(id => [id, 0]));
+      for (const row of rows) counts[row.livre_id]++;
       setBorrowCounts(counts);
     } catch {
-      // non-critical, ignore
+      if (!request.signal.aborted) setBorrowCounts({});
     }
-  };
+  }, [canSeeLoans, visibleBookIds]);
 
-  const fetchPendingCount = async () => {
-    const { count } = await supabase
+  useEffect(() => { void fetchBorrowCounts(); }, [fetchBorrowCounts]);
+
+  const fetchPendingCount = useCallback(async () => {
+    const request = ++pendingRequest.current;
+    if (!canAdd) return;
+    const { count, error: countError } = await supabase
       .from("bibli_pending_books")
       .select("id", { count: "exact", head: true })
       .in("status", ["pending", "researching", "ready"]);
-    setPendingCount(count || 0);
-  };
+    if (request === pendingRequest.current && !countError) setPendingCount(count || 0);
+  }, [canAdd]);
+
+  useEffect(() => { void fetchPendingCount(); }, [fetchPendingCount]);
 
   const uploadCover = async (file) => {
     const { blob, path } = await prepareCoverUpload(file);
@@ -536,24 +544,8 @@ export default function Livres() {
     return { blob: compressed, path: filename };
   };
 
-  const removePendingBook = async (pendingBook) => {
-    if (!canDelete) throw new Error("Droit de suppression nécessaire.");
-    const paths = [pendingBook.cover_path, pendingBook.evidence_path].filter(Boolean);
-    if (paths.length) {
-      const { error: storageError } = await supabase.storage
-        .from("bibli-pending-books")
-        .remove(paths);
-      if (storageError) throw storageError;
-    }
-    const { data: removed, error: recordError } = await supabase
-      .from("bibli_pending_books")
-      .delete()
-      .eq("id", pendingBook.id).select("id");
-    if (recordError) throw recordError;
-    if (removed?.[0]?.id !== pendingBook.id) throw new Error("Fiche absente ou autorisation insuffisante.");
-  };
-
   const handleAddBook = async (bookData) => {
+    if (!canAdd) return;
     const { data: catalogBook, error: validationError } = parseOrMessage(externalBookSchema, bookData);
     if (validationError || !catalogBook.categorie?.trim()) {
       setError(validationError || "Choisissez une catégorie avant d’ajouter le livre.");
@@ -574,7 +566,14 @@ export default function Livres() {
       if (err) throw err;
     } catch (err) {
       if (!shouldQueueWriteError(err)) throw err;
-      await enqueueOfflineAction({ type: "book:create", label: `Livre : ${catalogBook.titre}`, payload });
+      try {
+        await enqueueOfflineAction({
+          ownerId: session?.id, generation: session?.generation,
+          type: "book:create", label: `Livre : ${catalogBook.titre}`, payload,
+        });
+      } catch {
+        throw new Error("Sauvegarde locale impossible. Gardez les informations du livre et vérifiez votre session.");
+      }
       return { saved: true, offline: true };
     }
     await logActivity({
@@ -586,23 +585,24 @@ export default function Livres() {
     return { saved: true };
   };
 
-  const handleCameraScan = async (raw) => {
-    setShowCameraScanner(false);
-    if (raw.startsWith("biblesi://livre/")) {
-      const id = raw.replace("biblesi://livre/", "");
-      const found = livres.find((l) => l.id === id);
-      if (found) {
-        openEdit(found);
-        return;
-      }
+  const handleCameraScan = async (raw, signal) => {
+    const code = parseBookScan(raw);
+    if (!canAdd || !code) return "Code de livre non reconnu.";
+    if (code.id) {
+      const found = await readScannedBook(supabase, raw, { signal });
+      if (signal.aborted) return;
+      if (!found) return "Livre absent du catalogue ou inaccessible avec ce compte.";
+      if (canEdit) openEdit(found);
+      else setCopyBook(found);
+    } else {
+      setScannedIsbn(code.value);
     }
-    const cleanIsbn = raw.replace(/[-\s]/g, "").trim();
-    setScannedIsbn(cleanIsbn);
+    setShowCameraScanner(false);
   };
 
   const handleManualAdd = async (e) => {
     e.preventDefault();
-    if (manualLoading || !manualForm.titre.trim()) return;
+    if (!canAdd || bookWrite.current || !manualForm.titre.trim()) return;
     const categorie = resolveCategorySelection(
       manualForm.categorie,
       manualCustomCategory,
@@ -611,7 +611,7 @@ export default function Livres() {
       setError("Choisissez une catégorie ou indiquez le nom de la nouvelle catégorie.");
       return;
     }
-    const bookInput = { ...manualForm, categorie };
+    const bookInput = { ...manualForm, categorie, couverture_url: manualImageFile ? null : manualForm.couverture_url };
     const { data: validatedBook, error: validationError } = parseOrMessage(bookSchema, {
       ...bookInput,
       tags: bookInput.tags.split(",").map(t => t.trim()).filter(Boolean),
@@ -620,20 +620,27 @@ export default function Livres() {
     const id = crypto.randomUUID();
     let queuedCover = null;
     let committed = false;
+    bookWrite.current = true;
     setManualLoading(true);
     setError("");
     try {
       const existing = await findExistingBook(validatedBook);
       if (existing) {
+        if (pendingToAdd) {
+          setError("Cette édition est déjà au catalogue. Vérifiez sa quantité et actualisez les livres à identifier.");
+          return;
+        }
         setShowManualForm(false);
         setCopyBook(existing);
-        if (pendingToAdd) setError("Cette édition existe déjà. Vérifiez l’exemplaire avant de retirer la fiche des livres à identifier.");
         return;
       }
+      const client = pendingToAdd
+        ? await pinnedClient({ ownerId: session.id, generation: session.generation })
+        : supabase;
       let couverture_url = validatedBook.couverture_url;
       if (manualImageFile) {
         queuedCover = await prepareCoverUpload(manualImageFile);
-        const { error: uploadError } = await supabase.storage
+        const { error: uploadError } = await client.storage
           .from("bibli-covers")
           .upload(queuedCover.path, queuedCover.blob, {
             contentType: queuedCover.blob.type || "image/jpeg",
@@ -651,19 +658,15 @@ export default function Livres() {
         disponible: validatedBook.statut === "disponible",
         couverture_url: couverture_url || null,
       };
-      const { data: createdBook, error: err } = await supabase.from("bibli_livres").insert([payload]).select("id").single();
-      if (err) throw err;
-      committed = true;
       let pendingCleanupError = "";
-      if (pendingToAdd && createdBook?.id) {
-        try {
-          await removePendingBook(pendingToAdd);
-        } catch (pendingError) {
-          pendingCleanupError =
-            "Le livre a été ajouté, mais la fiche à identifier doit encore être supprimée : " +
-            pendingError.message;
-        }
+      if (pendingToAdd) {
+        const warning = await resolvePendingBook(client, pendingToAdd, payload);
+        if (warning) pendingCleanupError = "Livre ajouté. " + warning;
+      } else {
+        const { error: err } = await client.from("bibli_livres").insert([payload]).select("id").single();
+        if (err) throw err;
       }
+      committed = true;
       setShowManualForm(false);
       setManualForm(emptyManualForm);
       setManualCustomCategory("");
@@ -676,17 +679,19 @@ export default function Livres() {
         description: `Livre « ${bookInput.titre.trim()} » ajouté manuellement (ISBN: ${bookInput.isbn || "—"} | Auteur: ${bookInput.auteur || "—"} | Catégorie: ${bookInput.categorie || "—"} | Langue: ${bookInput.langue || "—"} | Année: ${bookInput.annee || "—"} | Éditeur: ${bookInput.editeur || "—"} | Exemplaires: ${bookInput.nb_exemplaires || 1})`,
         user_info: session?.username || "",
       });
-      await fetchLivres();
-      await fetchCategories();
-      await fetchPendingCount();
+      await Promise.all([fetchLivres(), fetchCategories(), fetchPendingCount(), fetchShelves()]);
     } catch (err) {
       if (!committed && shouldQueueWriteError(err)) {
         try {
           const coverFile = queuedCover || (manualImageFile && await prepareCoverUpload(manualImageFile));
           await enqueueOfflineAction({
-            type: "book:create",
+            ownerId: session?.id, generation: session?.generation,
+            type: pendingToAdd ? "book:resolve" : "book:create",
             label: `Livre manuel : ${validatedBook.titre}`,
-            payload: { ...validatedBook, id, disponible: validatedBook.statut === "disponible" },
+            payload: {
+              ...validatedBook, id, disponible: validatedBook.statut === "disponible",
+              ...(pendingToAdd && { pending: pendingReference(pendingToAdd) }),
+            },
             files: coverFile ? { cover: coverFile } : {},
           });
           setShowManualForm(false);
@@ -701,30 +706,37 @@ export default function Livres() {
         }
         return;
       }
+      if (pendingToAdd && (err.code === "PT409" || err.code === "23505")) {
+        setError("Cette fiche a changé ou l’édition est déjà classée. Actualisez le catalogue avant de continuer.");
+        await Promise.all([fetchLivres(), fetchPendingCount()]);
+        return;
+      }
       setError("Erreur lors de l'ajout manuel : " + err.message);
     } finally {
+      bookWrite.current = false;
       setManualLoading(false);
     }
   };
 
   const handleDeleteConfirmed = async () => {
     if (!confirmDelete || !canDelete) return;
-    const id = confirmDelete;
+    const livre = confirmDelete;
+    const id = livre.id;
     setConfirmDelete(null);
     try {
-      const livre = livres.find((l) => l.id === id);
+      if (!livre.updated_at) throw new Error("Actualisez le catalogue avant de supprimer la fiche.");
       const { data: modified, error: err } = await supabase
         .from("bibli_livres")
         .delete()
-        .eq("id", id).select("id");
+        .eq("id", id).eq("updated_at", livre.updated_at).select("id");
       if (err) throw err;
-      if (modified?.[0]?.id !== id) throw new Error("Fiche absente ou autorisation insuffisante.");
+      if (modified?.[0]?.id !== id) throw new Error("Fiche modifiée, absente ou inaccessible. Actualisez le catalogue.");
       await logActivity({
         action_type: "livre_supprime",
         description: `Livre « ${livre?.titre || id} » supprimé (ISBN: ${livre?.isbn || "—"} | Auteur: ${livre?.auteur || "—"} | Catégorie: ${livre?.categorie || "—"} | Éditeur: ${livre?.editeur || "—"} | Année: ${livre?.annee || "—"} | Exemplaires: ${livre?.nb_exemplaires || "—"})`,
         user_info: session?.username || "",
       });
-      await fetchLivres();
+      await Promise.all([fetchLivres(), fetchShelves()]);
     } catch (err) {
       setError("Erreur lors de la suppression : " + err.message);
     }
@@ -771,7 +783,9 @@ export default function Livres() {
 
   const handleEditSave = async (e) => {
     e.preventDefault();
-    if (!canEdit || !editLivre || editLoading) return;
+    if (!canEdit || !editLivre || bookWrite.current) return;
+    if (!editLivre.updated_at) return setError("Actualisez le catalogue avant de modifier cette fiche.");
+    bookWrite.current = true;
     setEditLoading(true);
     setError("");
     try {
@@ -781,7 +795,6 @@ export default function Livres() {
       );
       if (!categorie) {
         setError("Choisissez une catégorie ou indiquez le nom de la nouvelle catégorie.");
-        setEditLoading(false);
         return;
       }
       const editInput = { ...editForm, categorie };
@@ -793,7 +806,7 @@ export default function Livres() {
             .map((t) => t.trim())
             .filter(Boolean)
         : [];
-      let couverture_url = editInput.couverture_url;
+      let couverture_url = editImageFile ? null : editInput.couverture_url;
       const { data: validatedBook, error: validationError } = parseOrMessage(bookSchema, {
         ...editInput,
         couverture_url,
@@ -801,14 +814,13 @@ export default function Livres() {
       });
       if (validationError) {
         setError(validationError);
-        setEditLoading(false);
         return;
       }
       if (validatedBook.isbn && validatedBook.isbn !== normalizeISBN(editLivre.isbn)
         && await findExistingBook(validatedBook, editLivre.id)) {
         throw new Error("Cet ISBN appartient déjà à une autre fiche.");
       }
-      if (editImageFile) couverture_url = await uploadCover(editImageFile);
+      couverture_url = editImageFile ? await uploadCover(editImageFile) : validatedBook.couverture_url;
 
       const updateData = {
         ...validatedBook,
@@ -817,8 +829,8 @@ export default function Livres() {
         disponible,
       };
 
-      let update = supabase.from("bibli_livres").update(updateData).eq("id", editLivre.id);
-      if (editLivre.updated_at) update = update.eq("updated_at", editLivre.updated_at);
+      const update = supabase.from("bibli_livres").update(updateData)
+        .eq("id", editLivre.id).eq("updated_at", editLivre.updated_at);
       const { data: saved, error: err } = await update.select("id");
       if (err) throw err;
       if (saved?.[0]?.id !== editLivre.id) throw new Error("La fiche a changé ou n’est plus modifiable. Rouvrez-la avant de réessayer.");
@@ -833,8 +845,7 @@ export default function Livres() {
       setEditCustomCategory("");
       setEditImageFile(null);
       setEditImagePreview(null);
-      await fetchLivres();
-      await fetchCategories();
+      await Promise.all([fetchLivres(), fetchCategories(), fetchShelves()]);
     } catch (err) {
       const msg = err?.message || String(err);
       if (shouldQueueWriteError(err)) {
@@ -843,21 +854,38 @@ export default function Livres() {
         setError("Erreur lors de la modification : " + msg);
       }
     } finally {
+      bookWrite.current = false;
       setEditLoading(false);
     }
   };
 
-  const openHistorique = async (livre) => {
+  const closeHistorique = () => {
+    historyRequest.current?.abort();
+    setHistorique(null);
+  };
+
+  const openHistorique = async (livre, number = 1) => {
+    if (!canSeeLoans) return;
+    historyRequest.current?.abort();
+    const controller = new AbortController();
+    historyRequest.current = controller;
+    setHistorique({ livre, page: number, loading: true });
     try {
-      const { data, error: err } = await supabase
+      const from = (number - 1) * HISTORY_PAGE_SIZE;
+      const { data, error: err, count } = await supabase
         .from("bibli_prets")
-        .select("*, bibli_etudiants(nom, prenom)")
+        .select("id, date_pret, date_retour_prevue, rendu, statut, etudiants:bibli_etudiants(nom, prenom)", { count: "exact" })
         .eq("livre_id", livre.id)
-        .order("date_pret", { ascending: false });
+        .order("date_pret", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, from + HISTORY_PAGE_SIZE - 1)
+        .abortSignal(controller.signal);
+      if (controller.signal.aborted) return;
+      if (number > 1 && (err?.code === "PGRST103" || (!err && !data?.length))) return openHistorique(livre, 1);
       if (err) throw err;
-      setHistorique({ livre, data: data || [] });
-    } catch (err) {
-      setError("Impossible de charger l'historique : " + err.message);
+      setHistorique({ livre, page: number, data: data || [], totalPages: Math.ceil(count / HISTORY_PAGE_SIZE) });
+    } catch {
+      if (!controller.signal.aborted) setHistorique({ livre, page: number, failed: true });
     }
   };
 
@@ -907,11 +935,15 @@ export default function Livres() {
 
   const handleCsvFileChange = (e) => {
     const file = e.target.files[0];
-    if (!file || importLoading) return;
+    if (!file || importLoading || !canAdd) return;
     e.target.value = "";
     setError("");
     setCsvRows([]);
     setImportSuccess(null);
+    if (!/\.csv$/i.test(file.name) || !file.size || file.size > 5 * 1024 * 1024) {
+      setError("Choisissez un fichier CSV non vide de 5 Mo maximum.");
+      return;
+    }
     setImportLoading(true);
     Papa.parse(file, {
       header: true,
@@ -934,7 +966,8 @@ export default function Livres() {
   };
 
   const handleCsvImport = async () => {
-    if (!csvRows.length || importLoading) return;
+    if (!canAdd || !csvRows.length || importLoading || bookWrite.current) return;
+    bookWrite.current = true;
     setImportLoading(true);
     setError("");
     try {
@@ -1021,23 +1054,24 @@ export default function Livres() {
       });
       setImportSuccess({ inserted, skipped });
       setCsvRows([]);
-      await fetchLivres();
-      await fetchCategories();
+      await Promise.all([fetchLivres(), fetchCategories(), fetchShelves()]);
     } catch (err) {
       setError("Erreur lors de l'import CSV : " + err.message);
     } finally {
+      bookWrite.current = false;
       setImportLoading(false);
     }
   };
 
   // ── Filtering + sorting + pagination (server-side) ──
   const fetchCategories = async () => {
+    const request = ++categoriesRequest.current;
     const { data, error: categoriesError } = await supabase
       .from("bibli_categories")
       .select("name")
       .order("name", { ascending: true });
 
-    if (!categoriesError) {
+    if (request === categoriesRequest.current && !categoriesError) {
       setAllCategories((data || []).map((category) => category.name));
     }
   };
@@ -1294,16 +1328,17 @@ export default function Livres() {
             {selectedIds.size} sélectionné{selectedIds.size > 1 ? "s" : ""}
           </span>
           <button
-            onClick={() => setSelectedIds(new Set())}
+            disabled={bulkLoading}
+            onClick={() => setSelectedIds(new Map())}
             className="text-xs px-2 py-1 rounded bg-white/10 text-biblio-muted hover:bg-white/20 transition-colors"
           >
             Désélectionner
           </button>
-          <div className="flex items-center gap-2 ml-auto">
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
             <button
               onClick={() => {
                 const selected = livres.filter((l) => selectedIds.has(l.id));
-                printLabels(selected);
+                if (!printLabels(selected)) toast.warning("Autorisez les fenêtres d’impression dans votre navigateur, puis réessayez.");
               }}
               className="text-xs px-3 py-1 rounded bg-white/10 text-biblio-text hover:bg-white/20 transition-colors flex items-center gap-1"
             >
@@ -1311,7 +1346,7 @@ export default function Livres() {
             </button>
             <select
               onChange={(e) => {
-                if (e.target.value) handleBulkStatusChange(e.target.value);
+                if (e.target.value) applySelection("status", e.target.value);
                 e.target.value = "";
               }}
               className="text-xs bg-white/10 border border-white/10 rounded px-2 py-1 text-biblio-text"
@@ -1358,13 +1393,13 @@ export default function Livres() {
               <LivreCard
                 key={livre.id}
                 livre={livre}
-                onDelete={canDelete ? setConfirmDelete : undefined}
+                onDelete={canDelete ? () => setConfirmDelete(livre) : undefined}
                 onEdit={canEdit ? openEdit : undefined}
-                onHistorique={can("prets_voir") ? openHistorique : undefined}
+                onHistorique={canSeeLoans ? () => openHistorique(livre) : undefined}
                 onQrCode={(l) => setQrLivre(l)}
                 onDuplicate={canAdd && canEdit ? handleDuplicate : undefined}
                 onCreatePret={can("prets_creer") ? handleCreatePretFromLivre : undefined}
-                borrowCount={borrowCounts[livre.id]}
+                borrowCount={canSeeLoans ? borrowCounts[livre.id] : undefined}
               />
             ))}
           </div>
@@ -1385,6 +1420,7 @@ export default function Livres() {
                           livres.length > 0 &&
                           selectedIds.size === livres.length
                         }
+                        disabled={bulkLoading}
                         onChange={toggleSelectAll}
                         className="rounded accent-biblio-accent"
                       />
@@ -1431,7 +1467,8 @@ export default function Livres() {
                             type="checkbox"
                             aria-label={`Sélectionner ${livre.titre}`}
                             checked={selectedIds.has(livre.id)}
-                            onChange={() => toggleSelect(livre.id)}
+                            disabled={bulkLoading}
+                            onChange={() => toggleSelect(livre)}
                             className="rounded accent-biblio-accent"
                           />
                         </td>
@@ -1486,7 +1523,7 @@ export default function Livres() {
                         </td>
                         {/* Emprunts */}
                         <td className="px-4 py-2 text-biblio-muted hidden xl:table-cell text-center">
-                          {borrowCounts[livre.id] ?? 0}×
+                          {canSeeLoans && borrowCounts[livre.id] != null ? borrowCounts[livre.id] + "×" : "—"}
                         </td>
                         {/* Actions */}
                         <td className="px-4 py-2">
@@ -1498,6 +1535,16 @@ export default function Livres() {
                             >
                               <QrCode className="w-3.5 h-3.5" />
                             </button>
+                            {canSeeLoans && (
+                              <button
+                                type="button" title="Historique"
+                                aria-label={`Historique de ${livre.titre}`}
+                                onClick={() => openHistorique(livre)}
+                                className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-text hover:bg-white/10 transition-colors"
+                              >
+                                <History className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             <button
                               onClick={() => handleDuplicate(livre)}
                               className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-text hover:bg-white/10 transition-colors"
@@ -1515,7 +1562,7 @@ export default function Livres() {
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
                             <button
-                              onClick={() => setConfirmDelete(livre.id)}
+                              onClick={() => setConfirmDelete(livre)}
                               className="p-1.5 rounded-lg text-biblio-muted hover:text-biblio-danger hover:bg-biblio-danger/10 transition-colors"
                               title="Supprimer"
                               disabled={!canDelete}
@@ -1537,10 +1584,10 @@ export default function Livres() {
 
       {/* ── MODAL : Ajout manuel ── */}
       <AnimatePresence>{canAdd && showManualForm && (
-        <MotionOverlay className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm overflow-y-auto py-8 px-4">
+        <MotionOverlay role="dialog" aria-modal="true" aria-labelledby="manual-book-title" className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm overflow-y-auto py-8 px-4">
           <div data-motion-panel className="bg-biblio-card rounded-2xl border border-white/10 w-full max-w-2xl shadow-2xl">
             <div className="flex items-center justify-between px-6 py-5 border-b border-white/10">
-              <h2 className="text-lg font-semibold flex items-center gap-2">
+              <h2 id="manual-book-title" className="text-lg font-semibold flex items-center gap-2">
                 <PlusCircle className="w-5 h-5 text-biblio-accent" /> Ajouter un
                 livre manuellement
               </h2>
@@ -1559,7 +1606,8 @@ export default function Livres() {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleManualAdd} className="p-6 space-y-5">
+            <form onSubmit={handleManualAdd} className="p-4 sm:p-6">
+              <fieldset disabled={manualLoading} className="min-w-0 space-y-5">
               <div>
                 <label className="text-xs font-medium text-biblio-muted block mb-2">
                   Image de couverture
@@ -1573,6 +1621,9 @@ export default function Livres() {
                         setManualImagePreview(null);
                         return;
                       }
+                      const invalid = validateImageFile(file);
+                      if (invalid || !file.size) return setError(invalid || "L’image est vide.");
+                      setError("");
                       setManualImageFile(file);
                       setManualImagePreview(URL.createObjectURL(file));
                     }}
@@ -1784,6 +1835,7 @@ export default function Livres() {
                   Annuler
                 </button>
               </div>
+              </fieldset>
             </form>
           </div>
         </MotionOverlay>
@@ -1791,10 +1843,10 @@ export default function Livres() {
 
       {/* ── MODAL : Édition livre ── */}
       <AnimatePresence>{canEdit && editLivre && (
-        <MotionOverlay className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm overflow-y-auto py-8 px-4">
+        <MotionOverlay role="dialog" aria-modal="true" aria-labelledby="edit-book-title" className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm overflow-y-auto py-8 px-4">
           <div data-motion-panel className="bg-biblio-card rounded-2xl border border-white/10 w-full max-w-2xl shadow-2xl">
             <div className="flex items-center justify-between px-6 py-5 border-b border-white/10">
-              <h2 className="text-lg font-semibold flex items-center gap-2">
+              <h2 id="edit-book-title" className="text-lg font-semibold flex items-center gap-2">
                 <Pencil className="w-5 h-5 text-biblio-accent" /> Modifier le
                 livre
               </h2>
@@ -1807,18 +1859,19 @@ export default function Livres() {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleEditSave} className="p-6 space-y-5">
+            <form onSubmit={handleEditSave} className="p-4 sm:p-6">
+              <fieldset disabled={editLoading} className="min-w-0 space-y-5">
               <div>
                 <label className="text-xs font-medium text-biblio-muted block mb-2">
                   Image de couverture
                 </label>
                 <div className="flex gap-4 items-start flex-wrap">
-                  {(editImagePreview || editForm.couverture_url) && (
+                  {editCover && (
                     <div className="relative inline-block">
                       {editImagePreviewError ? (
                         <div className="flex h-32 w-24 flex-col items-center justify-center gap-1 rounded-lg border border-biblio-danger/50 bg-biblio-danger/10 p-2 text-center text-[11px] text-biblio-danger"><AlertCircle className="h-5 w-5" />Aperçu impossible</div>
                       ) : (
-                        <img src={editImagePreview || editForm.couverture_url} alt="Aperçu de couverture" className="h-32 max-w-40 rounded-lg border border-white/10 object-contain" onError={() => setEditImagePreviewError(true)} />
+                        <img src={editCover} referrerPolicy="no-referrer" alt="Aperçu de couverture" className="h-32 max-w-40 rounded-lg border border-white/10 object-contain" onError={() => setEditImagePreviewError(true)} />
                       )}
                       {editImagePreview && (
                         <button
@@ -1842,15 +1895,18 @@ export default function Livres() {
                       {editImageFile ? editImageFile.name : "Changer l'image…"}
                       <input
                         type="file"
-                        accept="image/*"
+                        accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
                         className="sr-only"
                         onChange={(e) => {
                           const file = e.target.files[0];
                           if (!file) return;
+                          e.target.value = "";
+                          const invalid = validateImageFile(file);
+                          if (invalid || !file.size) return setError(invalid || "L’image est vide.");
+                          setError("");
                           setEditImageFile(file);
                           setEditImagePreview(URL.createObjectURL(file));
                           setEditImagePreviewError(false);
-                          e.target.value = "";
                         }}
                       />
                     </label>
@@ -2058,36 +2114,47 @@ export default function Livres() {
                   Annuler
                 </button>
               </div>
+              </fieldset>
             </form>
           </div>
         </MotionOverlay>
       )}</AnimatePresence>
 
       {/* ── MODAL : Historique ── */}
-      <AnimatePresence>{historique && (
-        <MotionOverlay className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm px-4">
-          <div data-motion-panel className="bg-biblio-card rounded-2xl border border-white/10 w-full max-w-xl shadow-2xl">
-            <div className="flex items-center justify-between px-6 py-5 border-b border-white/10">
-              <h2 className="text-base font-semibold">
+      <AnimatePresence>{canSeeLoans && historique && (
+        <MotionOverlay role="dialog" aria-modal="true" aria-labelledby="book-history-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm px-4">
+          <div data-motion-panel className="max-h-[90dvh] overflow-y-auto bg-biblio-card rounded-2xl border border-white/10 w-full max-w-xl shadow-2xl">
+            <div className="flex items-center justify-between gap-2 px-6 py-4 border-b border-white/10">
+              <h2 id="book-history-title" className="min-w-0 text-base font-semibold [overflow-wrap:anywhere]">
                 Historique — {historique.livre.titre}
               </h2>
               <button
                 aria-label="Fermer l’historique"
-                onClick={() => setHistorique(null)}
-                className="text-biblio-muted hover:text-biblio-text"
+                onClick={closeHistorique}
+                className="grid size-11 shrink-0 place-items-center text-biblio-muted hover:text-biblio-text"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
             <div className="p-6 max-h-96 overflow-y-auto">
-              {historique.data.length === 0 ? (
+              {historique.loading ? (
+                <p role="status" className="py-4 text-center text-sm text-biblio-muted">Chargement de l’historique…</p>
+              ) : historique.failed ? (
+                <div role="alert" className="text-sm text-biblio-danger">
+                  Historique indisponible. <button type="button" className="underline" onClick={() => openHistorique(historique.livre, historique.page)}>Réessayer</button>
+                </div>
+              ) : historique.data.length === 0 ? (
                 <p className="text-sm text-biblio-muted text-center py-4">
                   Aucun prêt enregistré pour ce livre.
                 </p>
               ) : (
                 <div className="space-y-3">
-                  {historique.data.map((p) => (
-                    <div
+                  {historique.data.map((p) => {
+                    const status = getPretStatut(p);
+                    const badge = status === "retourné" ? "bg-biblio-success/20 text-biblio-success"
+                      : status === "en_cours" ? "bg-biblio-warning/20 text-biblio-warning"
+                      : "bg-biblio-danger/20 text-biblio-danger";
+                    return <div
                       key={p.id}
                       className="flex items-center justify-between text-sm border-b border-white/5 pb-3"
                     >
@@ -2098,29 +2165,32 @@ export default function Livres() {
                             : "—"}
                         </p>
                         <p className="text-xs text-biblio-muted">
-                          {new Date(p.date_pret).toLocaleDateString("fr-FR")}
+                          {formatDate(p.date_pret)}
                         </p>
                       </div>
-                      <span
-                        className={`text-xs px-2 py-1 rounded-full ${p.rendu ? "bg-biblio-success/20 text-biblio-success" : "bg-biblio-warning/20 text-biblio-warning"}`}
-                      >
-                        {p.rendu ? "Rendu" : "En cours"}
+                      <span className={`shrink-0 rounded-full px-2 py-1 text-xs ${badge}`}>
+                        {PRET_LABELS[status]}
                       </span>
-                    </div>
-                  ))}
+                    </div>;
+                  })}
                 </div>
               )}
             </div>
+            {historique.totalPages > 1 && (
+              <nav className="px-4 pb-5" aria-label="Pages de l’historique des prêts">
+                <Pagination page={historique.page} totalPages={historique.totalPages} onPage={number => openHistorique(historique.livre, number)} />
+              </nav>
+            )}
           </div>
         </MotionOverlay>
       )}</AnimatePresence>
 
       {/* ── MODAL : Import CSV ── */}
       <AnimatePresence>{canAdd && showImportModal && (
-        <MotionOverlay className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm overflow-y-auto py-8 px-4">
+        <MotionOverlay role="dialog" aria-modal="true" aria-labelledby="csv-book-title" className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm overflow-y-auto py-8 px-4">
           <div data-motion-panel className="bg-biblio-card rounded-2xl border border-white/10 w-full max-w-3xl shadow-2xl">
             <div className="flex items-center justify-between px-6 py-5 border-b border-white/10">
-              <h2 className="text-lg font-semibold flex items-center gap-2">
+              <h2 id="csv-book-title" className="text-lg font-semibold flex items-center gap-2">
                 <Upload className="w-5 h-5 text-biblio-accent" /> Import CSV
               </h2>
               <button
@@ -2259,7 +2329,7 @@ export default function Livres() {
             title="Supprimer la sélection"
             message={`Supprimer définitivement les ${selectedIds.size} fiche(s) sélectionnée(s) sur cette page, avec tous leurs exemplaires ?`}
             danger
-            onConfirm={handleBulkDelete}
+            onConfirm={() => applySelection("delete")}
             onCancel={() => setConfirmBulk(false)}
           />
         )}
@@ -2267,7 +2337,7 @@ export default function Livres() {
           <ConfirmModal
             key="single-delete"
             title="Supprimer le livre"
-            message="Êtes-vous sûr de vouloir supprimer ce livre ? Cette action est irréversible."
+            message={`Supprimer définitivement « ${confirmDelete.titre} » et tous ses exemplaires ?`}
             danger
             onConfirm={handleDeleteConfirmed}
             onCancel={() => setConfirmDelete(null)}

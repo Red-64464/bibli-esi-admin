@@ -2,6 +2,14 @@
 
 Application d'administration pour la gestion d'une bibliothèque scolaire avec React, Vite, Tailwind et Supabase.
 
+## Exploitation de la version actuelle
+
+Les commandes de [développement et de validation](#installation-locale) figurent en bas de page. Les recommandations d’origine conservées ci-dessous sont historiques. Vérifier les fonctionnalités dans le code avant de planifier un ajout.
+
+Pour une mise en ligne, préparer ensemble le dépôt public et ce dépôt. Vérifier la surcharge Docker Compose du catalogue et le réseau privé du relais. Examiner les migrations `20261227*.sql` dans l’ordre de leur horodatage et les appliquer une seule fois après essai sur une restauration privée. Préserver la liaison entre les comptes et les profils. Contrôler les permissions explicites des bibliothécaires avant et après. Les fonctions `bibli-admin`, `bibli-book-lookup` et `send-email` utilisent `supabase/functions/_shared/bibliesi.ts`. Publier uniquement ces fichiers dans leur environnement d’exécution, avec les secrets côté serveur.
+
+Les essais d’écriture utilisent des comptes fictifs isolés. Le script `deploy/verify-production.sh` contrôle les accès par des lectures agrégées et les réponses HTTP anonymes sur le VPS. Il ne valide pas les opérations d’un utilisateur connecté. Vérifier séparément les sauvegardes, les révisions servies et la reprise de l’application installée.
+
 ## Mon avis global sur le projet
 
 Le projet est déjà sur une **bonne base produit** : l'interface couvre les besoins les plus visibles d'une bibliothèque (livres, étudiants, prêts, statistiques, paramètres, historique) et la structure reste lisible pour un projet front connecté à Supabase.
@@ -264,13 +272,13 @@ Ce qui est encourageant, c'est que le potentiel vient surtout d'améliorations p
 ## Installation locale
 
 ```bash
-npm install
+npm ci
 npm run dev
 ```
 
 ### Variables d'environnement
 
-Créer un fichier `.env` avec au minimum :
+Dans un fichier `.env` local et ignoré par Git, configurer uniquement les valeurs publiques du client Supabase. Ne jamais placer un secret de serveur ou de service dans une variable `VITE_*`. Le relais local peut atteindre la base en ligne si cette URL est utilisée. Choisir un projet isolé pour les tests d’écriture.
 
 ```bash
 VITE_SUPABASE_URL=...
@@ -281,6 +289,7 @@ VITE_SUPABASE_ANON_KEY=...
 
 ```bash
 npm run lint
+node --test tests/*.mjs tests/*.js
 npm run build
 ```
 

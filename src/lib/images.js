@@ -21,6 +21,7 @@ export async function compressImage(file, options = {}) {
     maxSizeMB: options.maxSizeMB ?? 0.8,
     maxWidthOrHeight: options.maxWidthOrHeight ?? 1600,
     useWebWorker: true,
+    libURL: new URL("/ocr/compress.js", window.location.origin).href,
     fileType: options.fileType ?? "image/jpeg",
     initialQuality: options.initialQuality ?? 0.82,
   });

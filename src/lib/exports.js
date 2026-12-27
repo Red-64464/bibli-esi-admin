@@ -1,18 +1,23 @@
 import Papa from "papaparse";
 
+const formulaPrefix = /^(?:[\t\r\n]|\s*[=+\-@])/;
+
 const downloadBlob = (blob, filename) => {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  try {
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+  } finally {
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
 };
 
 export const exportCSV = (data, filename) => {
-  const csv = Papa.unparse(data, { escapeFormulae: true });
+  const csv = Papa.unparse(data, { escapeFormulae: formulaPrefix });
   const blob = new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8;" });
   downloadBlob(blob, filename + ".csv");
 };
@@ -32,7 +37,7 @@ export const exportExcel = (data, filename, sheetName = "Données") => {
   const safeCell = (value) => {
     const text = String(value ?? "");
     // Empêche les formules Excel injectées depuis des données utilisateur.
-    return /^[=+\-@]/.test(text) ? `'${text}` : text;
+    return formulaPrefix.test(text) ? `'${text}` : text;
   };
   const columns = [...new Set(data.flatMap((row) => Object.keys(row || {})))];
   const row = (cells) => `<Row>${cells.map((cell) => `<Cell><Data ss:Type="String">${xmlEscape(safeCell(cell))}</Data></Cell>`).join("")}</Row>`;

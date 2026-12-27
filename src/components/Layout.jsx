@@ -8,8 +8,8 @@ import { usePermissions } from "../contexts/usePermissions";
 import { useTheme } from "../contexts/useTheme";
 import { useAdminMotion } from "../contexts/useAdminMotion";
 import { supabase } from "../lib/supabase";
-import { getPretStatut } from "../lib/utils";
-import { readAllRows } from "../lib/readAllRows";
+import { overdueQuery } from "../lib/adminMetrics";
+import { useLibraryDay } from "../lib/adminMetricsClock";
 import { useRealtimeTables } from "../lib/realtime";
 import { backdropMotion, popoverMotion } from "../lib/motion";
 import OfflineSyncStatus from "./OfflineSyncStatus";
@@ -118,7 +118,8 @@ export default function Layout({ children }) {
   const { reduceMotion, setReduceMotion } = useAdminMotion();
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [overdueCount, setOverdueCount] = useState(0);
+  const [overdueCount, setOverdueCount] = useState(null);
+  const [alertsUnavailable, setAlertsUnavailable] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
   const [overdueList, setOverdueList] = useState([]);
   const [searchQuery, setSearchQuery] = useState("");
@@ -130,42 +131,74 @@ export default function Layout({ children }) {
   const closeSidebar = () => setSidebarOpen(false);
 
   const searchEnabled = can("recherche");
-  const showAlerts = can("prets_voir");
+  const showAlerts = can("prets_voir") && can("livres_voir") && can("etudiants_voir");
   const bell = useRef(null);
   const lastRequest = useRef(0);
+  const menuButton = useRef(null);
+  const closeButton = useRef(null);
+  const content = useRef(null);
+  const alertsButton = useRef(null);
 
+  const libraryDay = useLibraryDay();
   const fetchOverdue = useCallback(async () => {
     if (!showAlerts || !navigator.onLine || document.hidden) return;
     const request = ++lastRequest.current;
     try {
-      const loans = await readAllRows(() => supabase.from("bibli_prets")
-        .select("id,statut,rendu,date_pret,date_retour_prevue,livres:bibli_livres(titre),etudiants:bibli_etudiants(nom,prenom)", { count: "exact" })
-        .eq("rendu", false));
+      const { data, count, error } = await overdueQuery(supabase, libraryDay);
       if (request !== lastRequest.current) return;
-      const overdue = loans.filter(loan => getPretStatut(loan) === "en_retard")
-        .sort((a,b) => (a.date_retour_prevue || "").localeCompare(b.date_retour_prevue || ""));
-      setOverdueCount(overdue.length);
-      setOverdueList(overdue.slice(0, 5));
+      if (error || count == null) throw error ?? new Error("Nombre de prêts indisponible.");
+      setOverdueCount(count);
+      setOverdueList(data || []);
+      setAlertsUnavailable(false);
     } catch {
-      // Conserver le dernier décompte en cas de coupure.
+      if (request === lastRequest.current) setAlertsUnavailable(true);
     }
-  }, [showAlerts]);
+  }, [showAlerts, libraryDay]);
 
-  useRealtimeTables(showAlerts ? ["bibli_prets"] : [], fetchOverdue);
+  useRealtimeTables(showAlerts ? ["bibli_prets", "bibli_livres", "bibli_etudiants"] : [], fetchOverdue);
   useEffect(() => {
+    setOverdueCount(null);
+    setOverdueList([]);
+    setAlertsUnavailable(false);
+    setBellOpen(false);
     if (!showAlerts) return;
     fetchOverdue();
     const interval = setInterval(fetchOverdue, 60_000);
-    return () => clearInterval(interval);
-  }, [fetchOverdue, showAlerts]);
+    const invalidate = () => { lastRequest.current++; };
+    return () => {
+      clearInterval(interval);
+      invalidate();
+    };
+  }, [fetchOverdue, showAlerts, session?.id]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const desktop = window.matchMedia("(min-width: 1024px)");
+    const viewport = content.current;
+    const trigger = menuButton.current;
+    const reset = () => { if (desktop.matches) setSidebarOpen(false); };
+    desktop.addEventListener("change", reset);
+    viewport.inert = true;
+    closeButton.current?.focus();
+    return () => {
+      desktop.removeEventListener("change", reset);
+      viewport.inert = false;
+      if (!desktop.matches) trigger?.focus({ preventScroll: true });
+    };
+  }, [sidebarOpen]);
 
   useEffect(() => {
     const keyDown = event => {
-      if (event.key === "Escape") { setBellOpen(false); setSidebarOpen(false); }
-      if (searchEnabled && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      if (event.key === "Escape") {
+        if (bellOpen) alertsButton.current?.focus();
+        setBellOpen(false);
+        setSidebarOpen(false);
+      }
+      if (!sidebarOpen && searchEnabled && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        if (document.querySelector(':is([role="dialog"], [role="alertdialog"])[aria-modal="true"]:not([aria-hidden="true"])')) return;
         event.preventDefault();
-        const input = document.getElementById("global-search-input");
-        if (input) input.focus();
+        const input = document.getElementById("global-search-input") || document.getElementById("header-search-input");
+        if (input?.getClientRects().length) input.focus();
         else navigate("/recherche");
       }
     };
@@ -178,7 +211,7 @@ export default function Layout({ children }) {
       document.removeEventListener("keydown", keyDown);
       document.removeEventListener("pointerdown", closeBell);
     };
-  }, [navigate, searchEnabled]);
+  }, [navigate, searchEnabled, bellOpen, sidebarOpen]);
 
   const handleSearch = (e) => {
     e.preventDefault();
@@ -205,8 +238,8 @@ export default function Layout({ children }) {
         id="navigation-admin"
         className={`
           fixed h-full z-40 w-64 bg-biblio-card border-r border-white/10 flex flex-col
-          transition-[translate,visibility] duration-350 ease-[cubic-bezier(.22,.78,.24,1)]
-          ${sidebarOpen ? "visible translate-x-0" : "invisible -translate-x-full"}
+          duration-350 ease-[cubic-bezier(.22,.78,.24,1)]
+          ${sidebarOpen ? "visible translate-x-0 transition-[translate]" : "invisible -translate-x-full transition-[translate,visibility]"}
           lg:visible lg:translate-x-0
         `}
       >
@@ -214,16 +247,19 @@ export default function Layout({ children }) {
         <div className="flex items-center justify-between px-6 py-5 border-b border-white/10">
           <div className="flex items-center gap-2">
             <img
-              src={theme === "light" ? "/images/brand/logo-light.png" : "/images/brand/logo-dark.png"}
+              src={theme === "light" ? "/images/brand/logo-light-156.webp" : "/images/brand/logo-dark-156.webp"}
+              width={theme === "light" ? 468 : 428}
+              height={156}
               alt="Bibl'ESI"
               className="h-9 w-auto object-contain"
             />
           </div>
           <button
             type="button"
+            ref={closeButton}
             onClick={closeSidebar}
             aria-label="Fermer le menu"
-            className="lg:hidden text-biblio-muted hover:text-biblio-text transition-colors"
+            className="grid size-10 place-items-center lg:hidden text-biblio-muted hover:text-biblio-text transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
@@ -232,8 +268,8 @@ export default function Layout({ children }) {
         {/* Navigation */}
         <nav className="flex-1 px-3 py-4 overflow-y-auto space-y-4">
           {navGroups.map((group, gi) => {
-            const visibleItems = group.items.filter(({ perm }) =>
-              perm ? can(perm) : true,
+            const visibleItems = group.items.filter(({ perm, to }) =>
+              (!perm || can(perm)) && (to !== "/calendrier" || showAlerts),
             );
             if (visibleItems.length === 0) return null;
             return (
@@ -301,24 +337,27 @@ export default function Layout({ children }) {
       </aside>
 
       {/* Zone principale */}
-      <div className="flex-1 flex flex-col min-h-screen min-w-0 w-full max-w-full lg:ml-64">
+      <div ref={content} className="flex-1 flex flex-col min-h-screen min-w-0 w-full max-w-full lg:ml-64">
         {/* Top bar */}
         <header className="sticky top-0 z-20 bg-biblio-card border-b border-white/10 px-4 py-3 flex items-center gap-3 min-w-0 max-w-full relative">
           {/* Burger mobile */}
           <button
             type="button"
+            ref={menuButton}
             onClick={() => setSidebarOpen(true)}
             aria-label="Ouvrir le menu"
             aria-expanded={sidebarOpen}
             aria-controls="navigation-admin"
-            className="lg:hidden text-biblio-muted hover:text-biblio-text transition-colors z-10"
+            className="grid size-10 shrink-0 place-items-center lg:hidden text-biblio-muted hover:text-biblio-text transition-colors z-10"
           >
             <Menu className="w-6 h-6" />
           </button>
           <img
-            src={theme === "light" ? "/images/brand/logo-light.png" : "/images/brand/logo-dark.png"}
+            src={theme === "light" ? "/images/brand/logo-light-156.webp" : "/images/brand/logo-dark-156.webp"}
+            width={theme === "light" ? 468 : 428}
+            height={156}
             alt="Bibl'ESI"
-            className="absolute left-1/2 h-12 w-auto -translate-x-1/2 object-contain lg:hidden"
+            className="h-12 w-auto max-w-[36%] object-contain sm:hidden"
           />
 
           {/* Barre de recherche */}
@@ -330,6 +369,7 @@ export default function Layout({ children }) {
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-biblio-muted pointer-events-none" />
               <input
                 type="text"
+                id="header-search-input"
                 aria-label="Recherche globale"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -345,6 +385,7 @@ export default function Layout({ children }) {
             <button
               onClick={toggleTheme}
               className="p-2 rounded-lg text-biblio-muted hover:text-biblio-text hover:bg-white/10 transition-colors"
+              aria-label={theme === "dark" ? "Mode clair" : "Mode sombre"}
               title={theme === "dark" ? "Mode clair" : "Mode sombre"}
             >
               {theme === "dark" ? (
@@ -356,7 +397,12 @@ export default function Layout({ children }) {
             {/* Cloche notifications */}
             {showAlerts && <div ref={bell} className="relative">
               <button
-                onClick={() => setBellOpen((v) => !v)}
+                ref={alertsButton}
+                onClick={() => {
+                  if (!bellOpen && alertsUnavailable) fetchOverdue();
+                  setBellOpen(v => !v);
+                }}
+                aria-label={overdueCount > 0 ? `Notifications, ${overdueCount} en retard` : "Notifications"}
                 className="relative p-2 rounded-lg text-biblio-muted hover:text-biblio-text hover:bg-white/10 transition-colors"
                 title="Notifications"
                 aria-expanded={bellOpen}
@@ -373,7 +419,7 @@ export default function Layout({ children }) {
               <AnimatePresence>{bellOpen && (
               <m.div
                 {...popoverMotion}
-                className="absolute right-0 top-full mt-2 w-72 bg-biblio-card border border-white/10 rounded-xl shadow-xl z-50 overflow-hidden"
+                className="absolute right-0 top-full mt-2 w-72 max-w-[calc(100vw-2rem)] bg-biblio-card border border-white/10 rounded-xl shadow-xl z-50 overflow-hidden"
               >
                 <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
                   <span className="text-sm font-semibold text-biblio-text">
@@ -386,15 +432,24 @@ export default function Layout({ children }) {
                   )}
                 </div>
                 <div className="max-h-64 overflow-y-auto">
-                  {overdueList.length === 0 ? (
+                  {alertsUnavailable && <p role="status" className="px-4 py-2 text-xs text-biblio-muted">
+                    {overdueCount == null ? "Alertes indisponibles pour le moment." : "Dernières alertes connues. Actualisation impossible."}
+                  </p>}
+                  {overdueCount == null ? (
+                    !alertsUnavailable && <p role="status" className="p-4 text-xs text-biblio-muted">
+                      {navigator.onLine ? "Chargement des alertes…" : "Hors connexion"}
+                    </p>
+                  ) : overdueList.length === 0 ? (
                     <p className="text-xs text-biblio-muted text-center py-4">
                       Aucun retard en cours 🎉
                     </p>
                   ) : (
                     overdueList.map((p) => (
-                      <div
+                      <NavLink
+                        to={`/prets?statut=en_retard&pret=${encodeURIComponent(p.id)}`}
+                        onClick={() => setBellOpen(false)}
                         key={p.id}
-                        className="px-4 py-2.5 border-b border-white/5 last:border-0 hover:bg-white/5"
+                        className="block px-4 py-2.5 border-b border-white/5 last:border-0 hover:bg-white/5"
                       >
                         <p className="text-xs font-medium text-biblio-text line-clamp-1">
                           {p.livres?.titre || "—"}
@@ -404,7 +459,7 @@ export default function Layout({ children }) {
                             ? `${p.etudiants.prenom} ${p.etudiants.nom}`
                             : "—"}
                         </p>
-                      </div>
+                      </NavLink>
                     ))
                   )}
                 </div>

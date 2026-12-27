@@ -15,24 +15,32 @@ export function useRealtimeTables(tables, onChange, delay = 80) {
     let active = true;
     let connected = false;
     let timer = null;
+    let pending = false;
     const changed = new Set();
     const channel = supabase.channel(`live-${++subscriptionId}-${key}`);
     const schedule = (tablesToRefresh) => {
       if (!active) return;
       tablesToRefresh.forEach(table => changed.add(table));
-      if (timer !== null) return;
-      timer = setTimeout(() => {
+      if (timer !== null || pending || document.visibilityState === "hidden") return;
+      timer = setTimeout(async () => {
         timer = null;
         const batch = new Set(changed);
         changed.clear();
-        callbackRef.current(batch);
+        pending = true;
+        try {
+          await callbackRef.current(batch);
+        } finally {
+          pending = false;
+          if (changed.size) schedule([]);
+        }
       }, delay);
     };
     names.forEach(table => channel.on("postgres_changes", { event: "*", schema: "public", table }, () => schedule([table])));
     channel.subscribe(status => {
+      const wasConnected = connected;
       connected = status === "SUBSCRIBED";
       // Une lecture après chaque connexion couvre aussi les événements manqués hors ligne.
-      if (connected) schedule(names);
+      if (connected && !wasConnected) schedule(names);
     });
     const catchUp = () => {
       if (document.visibilityState === "visible" && navigator.onLine) schedule(names);

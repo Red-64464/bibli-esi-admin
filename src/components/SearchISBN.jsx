@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle, Loader2, Search } from "lucide-react";
 import { supabase } from "../lib/supabase";
 import { CREATE_CATEGORY, resolveCategorySelection } from "../lib/categories";
+import { isPublicCover } from "../lib/validation";
 import { formatShelfLocation } from "../lib/shelfLocation";
 
 export default function SearchISBN({ onBookFound, onCopyAdded, canAddCopy = true, categories = [], defaultBook, defaultIsbn, onDefaultIsbnUsed, onUnresolved }) {
@@ -24,6 +25,7 @@ export default function SearchISBN({ onBookFound, onCopyAdded, canAddCopy = true
   const [saving, setSaving] = useState(false);
   const panel = useRef(null);
   const activeLookup = useRef(null);
+  const submitting = useRef(false);
   useEffect(() => () => activeLookup.current?.abort(), []);
 
   const resetResult = useCallback(() => {
@@ -44,7 +46,7 @@ export default function SearchISBN({ onBookFound, onCopyAdded, canAddCopy = true
 
   const handleSearch = useCallback(async (input) => {
     const value = input.trim();
-    if (!value || saving) return;
+    if (!value || submitting.current || saving) return;
     resetResult();
     const controller = new AbortController();
     activeLookup.current = controller;
@@ -62,13 +64,13 @@ export default function SearchISBN({ onBookFound, onCopyAdded, canAddCopy = true
         setError(details?.error || "La recherche a échoué. Vérifiez la connexion puis réessayez.");
         // Une absence ou une indisponibilité des catalogues permet de mettre
         // le livre de côté, sans confondre une panne avec un ISBN absent.
-        if ([404, 503].includes(lookupError.context?.status)) onUnresolved?.(value);
+        if ([404, 409, 503].includes(lookupError.context?.status)) onUnresolved?.(value);
       } else if (data?.book) {
-        setBookData(data.book);
+        setBookData(isPublicCover(data.book.couverture_url) ? data.book : { ...data.book, couverture_url: null });
         setLookupSource(data.source || "catalogues");
         setLookupSources(Array.isArray(data.sources) ? data.sources : []);
       } else if (data?.results?.length) {
-        setResults(data.results);
+        setResults(data.results.map(book => isPublicCover(book.couverture_url) ? book : { ...book, couverture_url: null }));
       } else {
         setError("Aucun livre trouvé. Envoyez deux photos pour l’identifier plus tard.");
         onUnresolved?.(value);
@@ -109,16 +111,25 @@ export default function SearchISBN({ onBookFound, onCopyAdded, canAddCopy = true
   const copyBlocked = lookupSource === "catalogue" && (!canAddCopy || bookData?.nb_exemplaires >= 500);
 
   const confirm = async () => {
-    if (saving || copyBlocked) return;
+    if (submitting.current || saving || copyBlocked) return;
     setMessage("");
     if (!selectedShelf || differentShelf || loading) {
       setError("Choisissez obligatoirement la lettre et le chiffre de l’étagère.");
       return;
     }
     if (lookupSource === "catalogue") {
+      submitting.current = true;
       setSaving(true); setError("");
       try {
-        const { data, error: copyError } = await supabase.rpc("bibli_add_book_copy", { book_id: bookData.id, shelf: `${shelfNumber}${shelfLetter}` });
+        const { data, error: copyError } = await supabase.rpc("bibli_add_book_copy_if_current", {
+          book_id: bookData.id, shelf: `${shelfNumber}${shelfLetter}`, expected_count: bookData.nb_exemplaires,
+        });
+        if (copyError?.code === "PT409") {
+          resetResult();
+          setError("La quantité ou l’étagère a changé. Recherchez le livre et vérifiez sa fiche.");
+          onCopyAdded?.();
+          return;
+        }
         if (copyError && /network|failed to fetch|timeout|load failed/i.test(copyError.message || "")) {
           setBookData(null);
           setLookupSource("");
@@ -132,7 +143,7 @@ export default function SearchISBN({ onBookFound, onCopyAdded, canAddCopy = true
         setMessage(`Exemplaire ajouté en ${selectedShelf} · ${data} exemplaires au total.`);
         onCopyAdded?.();
       } catch (err) { setError(err.message || "Impossible d'ajouter l'exemplaire."); }
-      finally { setSaving(false); }
+      finally { submitting.current = false; setSaving(false); }
       return;
     }
     const categorie = resolveCategorySelection(selectedCategory, customCategory);
@@ -140,6 +151,7 @@ export default function SearchISBN({ onBookFound, onCopyAdded, canAddCopy = true
       setError("Choisissez une catégorie ou indiquez le nom de la nouvelle catégorie.");
       return;
     }
+    submitting.current = true;
     setSaving(true);
     setError("");
     try {
@@ -156,7 +168,7 @@ export default function SearchISBN({ onBookFound, onCopyAdded, canAddCopy = true
       setMessage(result.offline ? "Livre enregistré sur cet appareil, en attente de synchronisation." : `« ${bookData.titre} » ajouté en ${selectedShelf}.`);
     } catch (err) {
       setError(err.message || "Impossible d’ajouter ce livre.");
-    } finally { setSaving(false); }
+    } finally { submitting.current = false; setSaving(false); }
   };
 
   const selectResult = (book) => {

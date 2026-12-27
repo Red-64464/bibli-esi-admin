@@ -1,12 +1,13 @@
 import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
 import { logActivity } from "../lib/activityLog";
 import { useAuth } from "../contexts/useAuth";
+import { effectivePermissions, prerequisites } from "../lib/access";
 import { ALL_PERMISSIONS, usePermissions } from "../contexts/usePermissions";
-import { sendEmail, buildLoanConfirmationEmail, buildReminderEmail } from "../lib/email";
+import { sendNotificationTest } from "../lib/email";
 import ConfirmModal from "../components/ConfirmModal";
 import {
   UserCog,
@@ -165,6 +166,7 @@ function PermissionsGrid({ permissions, onChange }) {
           </button>
         </div>
       </div>
+      <p className="text-xs text-biblio-muted">La modification nécessite la lecture. Les prêts, réservations et notifications nécessitent aussi l’accès aux livres et aux étudiants.</p>
       <div className="grid gap-2">
         {PERMISSION_CATEGORIES.map((cat) => (
           <div key={cat.label} className="bg-white/5 rounded-lg px-3 py-2.5">
@@ -179,9 +181,10 @@ function PermissionsGrid({ permissions, onChange }) {
                 >
                   <input
                     type="checkbox"
+                    disabled={prerequisites(key).some(needed => !permissions[needed])}
                     checked={!!permissions[key]}
                     onChange={(e) =>
-                      onChange({ ...permissions, [key]: e.target.checked })
+                      onChange(effectivePermissions({ ...permissions, [key]: e.target.checked }, LIBRARIAN_PERM_KEYS))
                     }
                     className="w-3.5 h-3.5 rounded accent-biblio-accent"
                   />
@@ -252,6 +255,8 @@ export default function Admins() {
   });
   const [profileLoading, setProfileLoading] = useState(false);
   const [changeNotificationsId, setChangeNotificationsId] = useState(null);
+  const confirmedTest = useRef(null);
+  const testing = useRef(false);
   const [testEmail, setTestEmail] = useState("");
   const [testNotificationLoading, setTestNotificationLoading] = useState(false);
   const [testNotificationSent, setTestNotificationSent] = useState(false);
@@ -337,7 +342,6 @@ export default function Admins() {
       message: `Supprimer l'admin "${admin.username}" ? Cette action est irréversible.`,
       danger: true,
       onConfirm: async () => {
-        closeConfirm();
         try {
           const { error: err } = await supabase.functions.invoke("bibli-admin", {
             body: { action: "delete", id: admin.id },
@@ -354,6 +358,8 @@ export default function Admins() {
           await fetchAdmins();
         } catch (err) {
           setError("Erreur lors de la suppression : " + err.message);
+        } finally {
+          closeConfirm();
         }
       },
     });
@@ -451,56 +457,24 @@ export default function Admins() {
   };
 
   const handleTestNotifications = async () => {
-    const email = testEmail.trim();
-    if (!email) {
-      setError("Indiquez une adresse e-mail pour le test.");
-      return;
-    }
-
-    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000)
-      .toISOString()
-      .slice(0, 10);
-    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000)
-      .toISOString()
-      .slice(0, 10);
-    const confirmation = buildLoanConfirmationEmail({
-      prenom: "Test",
-      nom: "Notification",
-      titre: "Livre de test Bibl'ESI",
-      datePret: new Date().toISOString().slice(0, 10),
-      dateRetour: tomorrow,
-    });
-    const reminder = buildReminderEmail({
-      prenom: "Test",
-      nom: "Notification",
-      titre: "Livre de test Bibl'ESI",
-      dateRetour: yesterday,
-    });
-
+    if (testing.current || testNotificationLoading) return;
+    testing.current = true;
     try {
       setTestNotificationLoading(true);
       setTestNotificationSent(false);
       setError("");
-      await sendEmail({
-        to: email,
-        toName: "Test Notification",
-        ...confirmation,
-      });
-      await sendEmail({
-        to: email,
-        toName: "Test Notification",
-        ...reminder,
-      });
+      await sendNotificationTest(testEmail, confirmedTest);
       await logActivity({
         action_type: "notifications_test",
-        description: `Test notifications envoyé vers ${email}`,
+        description: "Deux e-mails de test envoyés",
         user_info: session?.username || "",
       });
       setTestNotificationSent(true);
       showSuccess("Deux e-mails de test ont été envoyés.");
     } catch (err) {
-      setError("Test notification impossible : " + err.message);
+      setError(err.message);
     } finally {
+      testing.current = false;
       setTestNotificationLoading(false);
     }
   };
@@ -1034,7 +1008,7 @@ export default function Admins() {
                       )}
                       Enregistrer
                     </button>
-                    <button
+                    <button aria-label="Fermer le profil"
                       onClick={() => setChangeProfileId(null)}
                       className="p-2.5 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg transition-colors"
                     >
@@ -1060,6 +1034,8 @@ export default function Admins() {
                     </label>
                     <input
                       type="email"
+                      aria-label="Adresse e-mail de test"
+                      disabled={testNotificationLoading}
                       value={testEmail}
                       onChange={(e) => {
                         setTestEmail(e.target.value);
@@ -1089,7 +1065,7 @@ export default function Admins() {
                       )}
                       Envoyer le test
                     </button>
-                    <button
+                    <button aria-label="Fermer le test de notification" disabled={testNotificationLoading}
                       onClick={() => {
                         setChangeNotificationsId(null);
                         setTestNotificationSent(false);
@@ -1124,7 +1100,7 @@ export default function Admins() {
                     )}
                     Enregistrer
                   </button>
-                  <button
+                  <button aria-label="Fermer la modification du mot de passe"
                     onClick={() => {
                       setChangePwdId(null);
                       setNewPwd("");
@@ -1160,7 +1136,7 @@ export default function Admins() {
                     )}
                     Appliquer
                   </button>
-                  <button
+                  <button aria-label="Fermer le choix du rôle"
                     onClick={() => {
                       setChangeRoleId(null);
                       setNewRole("librarian");
@@ -1192,7 +1168,7 @@ export default function Admins() {
                       )}
                       Enregistrer
                     </button>
-                    <button
+                    <button aria-label="Fermer les permissions"
                       onClick={() => setChangePermsId(null)}
                       className="p-2.5 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg transition-colors"
                     >

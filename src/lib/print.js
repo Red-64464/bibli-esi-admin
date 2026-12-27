@@ -19,7 +19,8 @@ function safeText(value, fallback = "—") {
 
 function printHtml(title, bodyHtml) {
   const win = window.open("", "_blank", "width=800,height=600");
-  if (!win) return;
+  if (!win) return false;
+  win.opener = null;
   win.document.write(`<!DOCTYPE html>
 <html>
 <head>
@@ -50,7 +51,8 @@ function printHtml(title, bodyHtml) {
 </html>`);
   win.document.close();
   win.focus();
-  setTimeout(() => win.print(), 300);
+  setTimeout(() => { if (!win.closed) win.print(); }, 300);
+  return true;
 }
 
 /**
@@ -70,7 +72,7 @@ export function printLabels(livres) {
     )
     .join("");
 
-  printHtml(
+  return printHtml(
     "Étiquettes livres",
     `<h1>Étiquettes — Bibl'ESI</h1>
      <div class="label-grid">${cards}</div>`,
@@ -113,5 +115,5 @@ export function printFichePret(pret) {
       <div>Signature étudiant</div>
     </div>`;
 
-  printHtml("Fiche de prêt", body);
+  return printHtml("Fiche de prêt", body);
 }

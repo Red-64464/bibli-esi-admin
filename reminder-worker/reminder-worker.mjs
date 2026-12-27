@@ -1,3 +1,4 @@
+import { loanSubject } from "./subject.mjs";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
@@ -15,9 +16,29 @@ function dateFr(date) {
   return date.split("-").reverse().join("/");
 }
 
+function activeSettings(rows) {
+  const values = Object.fromEntries(rows.map(({ key, value }) => [key, value]));
+  return rows.length === settingKeys.length && values.send_reminder_emails === "true" &&
+    ["true", "false"].includes(values.remind_on_due_date) &&
+    ["true", "false"].includes(values.notify_overdue) &&
+    /^([1-9]|[12]\d|30)$/.test(values.reminder_days_before) ? values : null;
+}
+
+function sameLoan(first, latest) {
+  return latest && first.livre_id && first.etudiant_id &&
+    ["id", "livre_id", "etudiant_id", "statut", "date_pret", "date_retour_prevue", "date_rappel"]
+      .every(key => first[key] === latest[key]);
+}
+
+function sameRecipient(first, latest) {
+  return first.bibli_etudiants && latest.bibli_etudiants &&
+    ["nom", "prenom", "numero_etudiant", "email"].every(key =>
+      first.bibli_etudiants[key] === latest.bibli_etudiants[key]);
+}
+
 function candidate(loan, settings, day) {
   const due = loan.date_retour_prevue;
-  if (!due || loan.rendu || loan.date_pret > day) return null;
+  if (!due || loan.rendu !== false || !["en_cours", "en_retard"].includes(loan.statut) || !loan.date_pret || loan.date_pret > day) return null;
   if (due < day) return settings.notify_overdue === "true" ? "overdue" : null;
   if (due === day) return settings.remind_on_due_date === "true" ? "due_today" : null;
   const reminder = loan.date_rappel || addDays(due, -Number(settings.reminder_days_before));
@@ -30,7 +51,7 @@ function mailParams(loan, kind, day) {
   const book = loan.bibli_livres || {};
   const title = book.titre || "Livre emprunté";
   const name = `${student.prenom || ""} ${student.nom || ""}`.trim() || "Étudiant";
-  const subject = overdue ? `⚠️ Retard de retour : ${title}` : `Rappel de retour : ${title}`;
+  const subject = loanSubject(overdue ? "⚠️ Retard de retour" : "Rappel de retour", title);
   const message = overdue
     ? `Bonjour ${name},\n\nLe livre « ${title} » aurait dû être retourné le ${dateFr(loan.date_retour_prevue)}.\n\nMerci de le retourner dès que possible.\n\nLa Bibliothèque ESI`
     : `Bonjour ${name},\n\nLe retour du livre « ${title} » est prévu le ${dateFr(loan.date_retour_prevue)}.\n\nMerci de penser à le rapporter à temps.\n\nLa Bibliothèque ESI`;
@@ -94,12 +115,11 @@ export async function run({
     body: data === undefined ? undefined : JSON.stringify(data),
   });
 
-  const settingsRows = await api("bibli_settings?select=key,value&key=in.(" + settingKeys.join(",") + ")");
-  const settings = Object.fromEntries(settingsRows.map(({ key, value }) => [key, value]));
-  if (settings.send_reminder_emails !== "true" ||
-      !["true", "false"].includes(settings.remind_on_due_date) ||
-      !["true", "false"].includes(settings.notify_overdue) ||
-      !/^([1-9]|[12]\d|30)$/.test(settings.reminder_days_before)) {
+  const getSettings = async () => activeSettings(await api(
+    "bibli_settings?select=key,value&key=in.(" + settingKeys.join(",") + ")",
+  ));
+  const settings = await getSettings();
+  if (!settings) {
     logger.log("[reminders] désactivés ou paramètres incomplets");
     return stats;
   }
@@ -110,7 +130,11 @@ export async function run({
 
   let sentRequest = false;
   const before = addDays(day, Number(settings.reminder_days_before));
-  const select = "id,date_pret,date_retour_prevue,date_rappel,rendu";
+  const select = "id,livre_id,etudiant_id,statut,date_pret,date_retour_prevue,date_rappel,rendu";
+  const getLoan = async id => (await api(
+    "bibli_prets?select=" + select + ",bibli_livres(titre),bibli_etudiants(nom,prenom,numero_etudiant,email)" +
+    "&id=eq." + id + "&rendu=eq.false&limit=1",
+  ))[0];
   const page = `bibli_prets?select=${select},bibli_notification_logs(kind)&bibli_notification_logs.scheduled_for=eq.${day}` +
     `&rendu=eq.false&date_retour_prevue=not.is.null&date_pret=lte.${day}` +
     `&or=(date_retour_prevue.lte.${day},date_rappel.eq.${day},and(date_rappel.is.null,date_retour_prevue.eq.${before}))` +
@@ -135,11 +159,11 @@ export async function run({
           sentRequest = false;
         }
         if (dateFormat.format(clock()) !== day) return stats;
-        const [current] = await api(`bibli_prets?select=${select},bibli_livres(titre),bibli_etudiants(nom,prenom,email)&id=eq.${loan.id}&rendu=eq.false&limit=1`);
-        if (!current || candidate(current, settings, day) !== kind) continue;
+        const current = await getLoan(loan.id);
+        if (!sameLoan(loan, current) || candidate(current, settings, day) !== kind) continue;
         const email = current.bibli_etudiants?.email;
         if (!email || !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(email)) continue;
-        const template_params = mailParams(current, kind, day);
+        if (dateFormat.format(clock()) !== day) return stats;
 
         // Réserver avant l'envoi. La clé unique (prêt, type, jour) arbitre
         // deux workers concurrents. -infinity = livraison non confirmée.
@@ -154,6 +178,30 @@ export async function run({
           throw error;
         }
         claimed = true;
+        const claim = "bibli_notification_logs?id=eq." + id + "&pret_id=eq." + loan.id +
+          "&kind=eq." + kind + "&scheduled_for=eq." + day + "&sent_at=eq.-infinity";
+        const release = async () => {
+          await api(claim, "DELETE");
+          claimed = false;
+        };
+
+        // La réservation prend du temps. Revalider le destinataire et le prêt
+        // au dernier moment, sans confondre ce refus avec un envoi incertain.
+        let latest, preferences;
+        try {
+          [latest, preferences] = await Promise.all([getLoan(loan.id), getSettings()]);
+        } catch (error) {
+          await release();
+          throw error;
+        }
+        const sameDay = dateFormat.format(clock()) === day;
+        if (!sameDay || !preferences || !sameLoan(current, latest) ||
+            !sameRecipient(current, latest) || candidate(latest, preferences, day) !== kind) {
+          await release();
+          if (!sameDay || !preferences) return stats;
+          continue;
+        }
+        const template_params = mailParams(latest, kind, day);
         sentRequest = true;
         try {
           await request(fetchFn, "EmailJS", "https://api.emailjs.com/api/v1.0/email/send", {
@@ -165,14 +213,13 @@ export async function run({
           // Réessai au cycle suivant uniquement en cas de refus explicite
           // et temporaire. Une coupure peut masquer un envoi déjà accepté.
           if (error.status === 429) {
-            await api("bibli_notification_logs?id=eq." + id, "DELETE");
-            claimed = false;
+            await release();
           }
           throw error;
         }
         delivered = true;
         stats.sent++;
-        await api("bibli_notification_logs?id=eq." + id, "PATCH", { sent_at: clock().toISOString() });
+        await api(claim, "PATCH", { sent_at: clock().toISOString() });
         await api("bibli_activity_logs", "POST", {
           action_type: "notification_envoyee",
           description: `Rappel automatique envoyé (${kind}).`,

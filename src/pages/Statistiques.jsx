@@ -1,13 +1,15 @@
-import { loanSeries, registrationHour } from "../lib/loanMetrics";
-import { libraryDay } from "../lib/circulation";
+import { usePermissions } from "../contexts/usePermissions";
+import { loanSeries } from "../lib/loanMetrics";
+import { useLibraryDay } from "../lib/adminMetricsClock";
+import { pageReader, statisticsSummary } from "../lib/adminMetrics";
 import { readAllRows } from "../lib/readAllRows";
 import PropTypes from "prop-types";
 import { chartTooltipProps } from "../lib/catalogPropTypes";
 import { useAdminMotion } from "../contexts/useAdminMotion";
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
-import { getPretStatut, formatDate } from "../lib/utils";
+import { formatDate } from "../lib/utils";
 import {
   BarChart2,
   Loader2,
@@ -100,176 +102,72 @@ function ChartSummary({ children }) {
 }
 
 export default function Statistiques() {
+  const { can } = usePermissions();
+  if (!can("livres_voir") || !can("etudiants_voir") || !can("prets_voir")) {
+    return (
+      <div className="space-y-3">
+        <h1 className="text-2xl font-bold">Statistiques</h1>
+        <p role="status">Pour consulter les statistiques, il faut pouvoir lire les livres, les étudiants et les prêts.</p>
+      </div>
+    );
+  }
+  return <StatisticsReport />;
+}
+
+function StatisticsReport() {
   const { reduceMotion } = useAdminMotion();
   const chartAnimation = { isAnimationActive: !reduceMotion, animationDuration: 450, animationBegin: 0 };
-  const [data, setData] = useState(null);
+  const [rows, setRows] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [periodFilter, setPeriodFilter] = useState("1an");
 
   const request = useRef(0);
-  const fetchStats = async () => {
+  const day = useLibraryDay();
+  const readStats = useMemo(() => pageReader({
+    bibli_prets: () => readAllRows(() => supabase.from("bibli_prets").select(
+      "id,livre_id,date_pret,date_retour,date_retour_prevue,created_at,statut,rendu,etudiants:bibli_etudiants(id,nom,prenom)", { count: "exact" },
+    )),
+    bibli_livres: () => readAllRows(() => supabase.from("bibli_livres")
+      .select("id,titre,categorie,date_ajout", { count: "exact" })),
+    bibli_etudiants: async () => {
+      const { count, error } = await supabase.from("bibli_etudiants").select("id", { count: "exact", head: true });
+      if (error || count == null) throw error ?? new Error("Nombre d’étudiants indisponible.");
+      return count;
+    },
+  }), []);
+
+  const fetchStats = useCallback(async changed => {
     const revision = ++request.current;
     try {
       setLoading(true);
+      // Le nom d’un lecteur est inclus dans la lecture des prêts.
+      const refresh = changed?.has("bibli_etudiants") ? new Set([...changed, "bibli_prets"]) : changed;
+      const result = await readStats(refresh);
+      if (request.current !== revision) return;
+      setRows(result);
       setError("");
-
-      const [prets, livres, etudiantsRes] = await Promise.all([
-        readAllRows(() => supabase.from("bibli_prets").select(
-          "id,date_pret,date_retour,date_retour_prevue,created_at,statut,rendu,livres:bibli_livres(id,titre),etudiants:bibli_etudiants(id,nom,prenom)", { count: "exact" },
-        )),
-        readAllRows(() => supabase.from("bibli_livres").select("id,titre,categorie,created_at", { count: "exact" })),
-        supabase.from("bibli_etudiants").select("id", { count: "exact", head: true }),
-      ]);
-      if (request.current !== revision) return;
-      if (etudiantsRes.error) throw etudiantsRes.error;
-      const totalEtudiants = etudiantsRes.count || 0;
-
-      // ─── KPIs ───────────────────────────────────────────────────────────────
-      const enCours = prets.filter(
-        (p) => getPretStatut(p) === "en_cours",
-      ).length;
-      const enRetard = prets.filter(
-        (p) => getPretStatut(p) === "en_retard",
-      ).length;
-      const thisMonth = libraryDay().slice(0, 7);
-      const livresAjoutees = livres.filter(l => l.created_at && libraryDay(l.created_at).startsWith(thisMonth)).length;
-
-      const tauxRotation =
-        livres.length > 0
-          ? Math.round((prets.length / livres.length) * 10) / 10
-          : 0;
-
-      const pretsRendus = prets.filter(
-        (p) => p.rendu && p.date_retour && p.date_pret,
-      );
-      const dureeMoyenne =
-        pretsRendus.length > 0
-          ? Math.round(
-              pretsRendus.reduce((sum, p) => {
-                const diff = Date.parse(libraryDay(p.date_retour)) - Date.parse(p.date_pret);
-                return sum + diff / (1000 * 60 * 60 * 24);
-              }, 0) / pretsRendus.length,
-            )
-          : 0;
-
-      // ─── Top 10 livres empruntés ─────────────────────────────────────────────
-      const pretsByBook = {};
-      prets.forEach((p) => {
-        const livre = p.livres ?? p.bibli_livres;
-        const id = livre?.id;
-        const titre = livre?.titre || "Inconnu";
-        if (!id) return;
-        if (!pretsByBook[id]) pretsByBook[id] = { name: titre, count: 0 };
-        pretsByBook[id].count++;
-      });
-      const topLivres = Object.values(pretsByBook)
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 10)
-        .map((d) => ({ name: d.name.slice(0, 25), prêts: d.count }));
-
-      // ─── Top 5 étudiants ─────────────────────────────────────────────────────
-      const pretsByStudent = {};
-      prets.forEach((p) => {
-        const etudiant = p.etudiants ?? p.bibli_etudiants;
-        const id = etudiant?.id;
-        if (!id) return;
-        const name = etudiant
-          ? `${etudiant.prenom} ${etudiant.nom}`
-          : "Inconnu";
-        if (!pretsByStudent[id]) pretsByStudent[id] = { name, count: 0 };
-        pretsByStudent[id].count++;
-      });
-      const topEtudiants = Object.values(pretsByStudent)
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 5)
-        .map((d) => ({ name: d.name, prêts: d.count }));
-
-      // ─── Catégories ──────────────────────────────────────────────────────────
-      const catCount = Object.create(null);
-      livres.forEach((l) => {
-        const cat = l.categorie || "Sans catégorie";
-        catCount[cat] = (catCount[cat] || 0) + 1;
-      });
-      const categories = Object.entries(catCount)
-        .map(([name, value]) => ({ name, value }))
-        .sort((a, b) => b.value - a.value)
-        .slice(0, 8);
-
-      setData({
-        kpis: {
-          totalLivres: livres.length,
-          totalEtudiants,
-          enCours,
-          enRetard,
-          totalPrets: prets.length,
-          livresAjoutees,
-          tauxRotation,
-          dureeMoyenne,
-        },
-        prets,
-        topLivres,
-        topEtudiants,
-        categories,
-        // ─── Heatmap: prêts par jour de la semaine ──────────────────────────
-        heatmapJours: (() => {
-          const jourLabels = ["Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim"];
-          const counts = new Array(7).fill(0);
-          prets.forEach((p) => {
-            const day = new Date(p.date_pret).getUTCDay();
-            // JS: 0=Sun → 6=Sat. Convert to 0=Mon → 6=Sun
-            counts[day === 0 ? 6 : day - 1]++;
-          });
-          return jourLabels.map((name, i) => ({ name, prêts: counts[i] }));
-        })(),
-        // ─── Heatmap: prêts par heure ──────────────────────────────────────
-        heatmapHeures: (() => {
-          const heures = Array.from({ length: 24 }, (_, i) => ({
-            name: `${i}h`,
-            prêts: 0,
-          }));
-          prets.forEach((p) => {
-            if (!p.created_at) return;
-            const h = registrationHour(p.created_at);
-            heures[h].prêts++;
-          });
-          return heures.filter(
-            (h) =>
-              h.prêts > 0 || (parseInt(h.name) >= 8 && parseInt(h.name) <= 18),
-          );
-        })(),
-        // ─── Livres dormants (jamais empruntés) ────────────────────────────
-        dormantBooks: (() => {
-          const empruntes = new Set(
-            prets.map((p) => p.livres?.id).filter(Boolean),
-          );
-          return livres
-            .filter((l) => !empruntes.has(l.id))
-            .map((l) => ({
-              id: l.id,
-              titre: l.titre,
-              categorie: l.categorie || "—",
-              ajout: l.created_at,
-            }));
-        })(),
-      });
-    } catch (err) {
-      if (request.current !== revision) return;
-      setError("Impossible de charger les statistiques : " + err.message);
+    } catch {
+      if (request.current === revision) setError("Impossible de charger les statistiques.");
     } finally {
       if (request.current === revision) setLoading(false);
     }
-  };
+  }, [readStats]);
 
   useEffect(() => {
     fetchStats();
-  }, []);
-  useRealtimeTables(["bibli_livres", "bibli_etudiants", "bibli_prets"], () => fetchStats());
+    const invalidate = () => { request.current++; };
+    return invalidate;
+  }, [fetchStats]);
+  useRealtimeTables(["bibli_livres", "bibli_etudiants", "bibli_prets"], fetchStats);
 
+  const data = useMemo(() => rows && statisticsSummary(rows, day), [rows, day]);
   const filteredPretsByMonth = useMemo(() =>
-    loanSeries(data?.prets ?? [], periodFilter), [data, periodFilter]);
+    loanSeries(data?.prets ?? [], periodFilter, day), [data, periodFilter, day]);
+  const periodLoans = filteredPretsByMonth.reduce((sum, item) => sum + item.prêts, 0);
+  const periodReturns = filteredPretsByMonth.reduce((sum, item) => sum + item.retours, 0);
 
-  if (loading) {
+  if (loading && !data) {
     return (
       <div className="flex justify-center py-20">
         <Loader2 className="w-8 h-8 animate-spin text-biblio-accent" />
@@ -277,11 +175,12 @@ export default function Statistiques() {
     );
   }
 
-  if (error) {
+  if (error || !data) {
     return (
-      <div className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2 max-w-xl mx-auto mt-8">
+      <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2 max-w-xl mx-auto mt-8">
         <AlertCircle className="w-4 h-4 shrink-0" />
         {error}
+        <button type="button" disabled={loading} onClick={() => fetchStats()} className="underline">Réessayer</button>
       </div>
     );
   }
@@ -291,6 +190,7 @@ export default function Statistiques() {
     topLivres,
     topEtudiants,
     categories,
+    allCategories,
     heatmapJours,
     heatmapHeures,
     dormantBooks,
@@ -311,6 +211,7 @@ export default function Statistiques() {
         </div>
         <div className="flex gap-2 flex-wrap">
           <button
+            disabled={loading}
             onClick={() => window.print()}
             className="flex items-center gap-2 px-4 py-2 bg-biblio-accent/20 hover:bg-biblio-accent/30 text-biblio-accent text-sm rounded-lg transition-colors print:hidden"
           >
@@ -318,7 +219,7 @@ export default function Statistiques() {
             Exporter en PDF
           </button>
           <button
-            onClick={fetchStats}
+            onClick={() => fetchStats()}
             disabled={loading}
             className="flex items-center gap-2 px-4 py-2 bg-white/10 hover:bg-white/20 text-sm text-biblio-text rounded-lg transition-colors disabled:opacity-60"
           >
@@ -426,7 +327,7 @@ export default function Statistiques() {
           </BarChart>
         </ResponsiveContainer>
         <ChartSummary>
-          Total sur la période affichée : {filteredPretsByMonth.reduce((sum, item) => sum + item.prêts, 0)} prêt{filteredPretsByMonth.reduce((sum, item) => sum + item.prêts, 0) !== 1 ? "s" : ""}.
+          Total sur la période affichée : {periodLoans} prêt{periodLoans !== 1 ? "s" : ""}.
         </ChartSummary>
       </div>
 
@@ -489,7 +390,7 @@ export default function Statistiques() {
           </LineChart>
         </ResponsiveContainer>
         <ChartSummary>
-          {filteredPretsByMonth.reduce((sum, item) => sum + item.prêts, 0)} emprunt{filteredPretsByMonth.reduce((sum, item) => sum + item.prêts, 0) !== 1 ? "s" : ""} et {filteredPretsByMonth.reduce((sum, item) => sum + item.retours, 0)} retour{filteredPretsByMonth.reduce((sum, item) => sum + item.retours, 0) !== 1 ? "s" : ""} sur la période affichée.
+          {periodLoans} emprunt{periodLoans !== 1 ? "s" : ""} et {periodReturns} retour{periodReturns !== 1 ? "s" : ""} sur la période affichée.
         </ChartSummary>
       </div>
 
@@ -587,7 +488,7 @@ export default function Statistiques() {
           )}
           {categories.length > 0 && (
             <ChartSummary>
-              {categories.map((category) => `${category.name} : ${category.value}`).join(" · ")} {categories.reduce((sum, category) => sum + category.value, 0) === 1 ? "livre" : "livres"}.
+              {allCategories.map((category) => `${category.name} : ${category.value}`).join(" · ")} {kpis.totalLivres === 1 ? "livre" : "livres"}.
             </ChartSummary>
           )}
         </div>
@@ -717,7 +618,7 @@ export default function Statistiques() {
               {dormantBooks.length} livre{dormantBooks.length !== 1 ? "s" : ""}{dormantBooks.length > 20 && " · 20 affichés"}
             </span>
           </h2>
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto" role="region" tabIndex={0} aria-label="Livres dormants, jamais empruntés">
             <table className="w-full text-sm">
               <thead>
                 <tr className="text-xs text-biblio-muted border-b border-white/10">

@@ -8,9 +8,9 @@ const settings = {
   remind_on_due_date: "true", notify_overdue: "true",
 };
 const loan = (id, due = day, reminder = null) => ({
-  id, rendu: false, date_pret: "2026-03-15", date_retour_prevue: due, date_rappel: reminder,
+  id, livre_id: "livre-" + id, etudiant_id: "lecteur-" + id, statut: "en_cours", rendu: false, date_pret: "2026-03-15", date_retour_prevue: due, date_rappel: reminder,
   bibli_livres: { titre: "Titre privé" },
-  bibli_etudiants: { nom: "Nom privé", email: `${id}@example.invalid` },
+  bibli_etudiants: { numero_etudiant: "1000", nom: "Nom privé", email: `${id}@example.invalid` },
 });
 
 // Aucun accès réseau. Simule la contrainte d'unicité de la base et des
@@ -38,13 +38,19 @@ function fixture(loans, overrides = {}) {
     }
     if (table === "bibli_notification_logs") {
       if (options.method === "POST") {
-        if ([...claims.values()].some(c => c.pret_id === body.pret_id)) {
+        if ([...claims.values()].some(c => c.pret_id === body.pret_id && c.kind === body.kind && c.scheduled_for === body.scheduled_for)) {
           return new Response("Nom privé", { status: 409 });
         }
         claims.set(body.id, body);
+        overrides.onClaim?.(loans, overrides);
         return new Response(null, { status: 201 });
       }
       const id = query.get("id").slice(3);
+      const reserved = claims.get(id);
+      assert.equal(query.get("pret_id"), "eq." + reserved.pret_id);
+      assert.equal(query.get("scheduled_for"), "eq." + reserved.scheduled_for);
+      assert.equal(query.get("kind"), "eq." + reserved.kind);
+      assert.equal(query.get("sent_at"), "eq.-infinity");
       if (options.method === "DELETE") claims.delete(id);
       if (options.method === "PATCH") {
         if (overrides.patchFailure) return new Response("Nom privé", { status: 500 });
@@ -71,7 +77,7 @@ function fixture(loans, overrides = {}) {
       VITE_EMAILJS_SERVICE_ID: "service", VITE_EMAILJS_PUBLIC_KEY: "clé simulée",
       VITE_EMAILJS_TEMPLATE_REMINDER_ID: "test",
     },
-    clock: () => new Date("2026-03-29T22:15:00Z"),
+    clock: () => new Date(overrides.now || "2026-03-29T22:15:00Z"),
     sleep: async ms => waits.push(ms),
     logger: { error: line => logs.push(line), log: line => logs.push(line) },
   });
@@ -115,6 +121,39 @@ test("un retour intervenu pendant le traitement empêche l’envoi", async () =>
   const f = fixture([loan("a"), loan("b")], { returned: "b" });
   assert.equal((await f.runOnce()).sent, 1);
   assert.equal(f.emails[0].to_email, "a@example.invalid");
+});
+
+test("la décision est réévaluée après réservation sans transmettre une information périmée", async () => {
+  for (const change of [
+    row => { row.rendu = true; },
+    row => { row.statut = "retourné"; },
+    row => { row.livre_id = "autre"; },
+    row => { row.etudiant_id = "autre"; },
+    row => { row.bibli_etudiants.email = "autre@example.invalid"; },
+    row => { row.bibli_etudiants.numero_etudiant = "9000"; },
+    row => { row.date_retour_prevue = "2026-04-04"; },
+    (_, opts) => { opts.now = "2026-03-30T22:00:00Z"; },
+    (_, opts) => { opts.settings = { ...settings, send_reminder_emails: "false" }; },
+    (_, opts) => { opts.settings = { ...settings, remind_on_due_date: "false" }; },
+    (_, opts) => { opts.settings = {}; },
+  ]) {
+    const f = fixture([loan("a")], { onClaim: ([row], opts) => change(row, opts) });
+    assert.equal((await f.runOnce()).sent, 0);
+    assert.equal(f.emails.length, 0);
+    assert.equal(f.claims.size, 0);
+  }
+});
+
+test("les titres longs gardent un sujet monoligne et le corps intégral", async () => {
+  const row = loan("a");
+  row.bibli_livres.titre = "Réseaux\r\n" + "📚".repeat(90);
+  const f = fixture([row]);
+  assert.equal((await f.runOnce()).sent, 1);
+  const item = f.emails[0];
+  assert(item.subject.length <= 160 && item.subject.endsWith("…"));
+  assert.equal(item.subject, Buffer.from(item.subject).toString());
+  assert.doesNotMatch(item.subject, /[\r\n]/);
+  assert(item.message.includes(row.bibli_livres.titre));
 });
 
 test("deux instances réservent un seul envoi", async () => {

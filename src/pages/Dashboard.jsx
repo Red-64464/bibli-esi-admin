@@ -1,9 +1,13 @@
+import { usePermissions } from "../contexts/usePermissions";
+import { useAuth } from "../contexts/useAuth";
+import { useLibraryDay } from "../lib/adminMetricsClock";
+import { dashboardLoans, attachLoanDetails, categoryBreakdown as countCategories, pageReader } from "../lib/adminMetrics";
 import { loanSeries } from "../lib/loanMetrics";
-import { libraryDay, loanEndDay, shiftDay } from "../lib/circulation";
+import { libraryDay, loanEndDay } from "../lib/circulation";
 import { chartTooltipProps } from "../lib/catalogPropTypes";
 import { useAdminMotion } from "../contexts/useAdminMotion";
 import { AnimatePresence } from "motion/react";
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { readAllRows } from "../lib/readAllRows";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
@@ -72,6 +76,17 @@ const DarkTooltip = ({ active, payload, label }) => {
 };
 
 export default function Dashboard() {
+  const { session } = useAuth();
+  const { can } = usePermissions();
+  const scope = [session?.id, can("livres_voir"), can("etudiants_voir"), can("prets_voir")].join("/");
+  return <DashboardContent key={scope} />;
+}
+
+function DashboardContent() {
+  const { can } = usePermissions();
+  const seeBooks = can("livres_voir");
+  const seeStudents = can("etudiants_voir");
+  const seeLoans = seeBooks && seeStudents && can("prets_voir");
   const { reduceMotion } = useAdminMotion();
   const chartAnimation = { isAnimationActive: !reduceMotion, animationDuration: 450, animationBegin: 0 };
   const [livres, setLivres] = useState([]);
@@ -86,55 +101,66 @@ export default function Dashboard() {
   const [refreshing, setRefreshing] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
   const latestRequest = useRef(0);
+  const exportJob = useRef(null);
 
-  useEffect(() => {
-    fetchDashboard();
-  }, []);
-  useRealtimeTables(["bibli_livres", "bibli_etudiants", "bibli_prets"], () => fetchDashboard(true));
+  const readDashboard = useMemo(() => pageReader({
+    bibli_livres: () => seeBooks ? readAllRows(() => supabase.from("bibli_livres").select(
+      "id,titre,auteur,categorie,emplacement,statut,disponible,nb_exemplaires,couverture_url,date_ajout", { count: "exact" },
+    )) : [],
+    bibli_etudiants: () => seeStudents ? readAllRows(() => supabase.from("bibli_etudiants").select(
+      "id,nom,prenom,email,date_inscription", { count: "exact" },
+    )) : [],
+    bibli_prets: () => seeLoans ? readAllRows(() => supabase.from("bibli_prets").select(
+      "id,livre_id,etudiant_id,date_pret,date_retour_prevue,date_rappel,rendu,statut", { count: "exact" },
+    )) : [],
+  }), [seeBooks, seeStudents, seeLoans]);
 
-  const fetchDashboard = async (silent = false) => {
+  const fetchDashboard = useCallback(async (silent = false, changed) => {
     const request = ++latestRequest.current;
     try {
       if (silent) setRefreshing(true);
       else setLoading(true);
-      const [books, students, loans] = await Promise.all([
-        readAllRows(() => supabase.from("bibli_livres").select(
-          "id,titre,auteur,categorie,emplacement,statut,disponible,nb_exemplaires,couverture_url,date_ajout", { count: "exact" },
-        )),
-        readAllRows(() => supabase.from("bibli_etudiants").select(
-          "id,nom,prenom,email,date_inscription", { count: "exact" },
-        )),
-        readAllRows(() => supabase.from("bibli_prets").select(
-          "id,livre_id,etudiant_id,date_pret,date_retour_prevue,date_rappel,rendu,statut,livres:bibli_livres(titre),etudiants:bibli_etudiants(nom,prenom,email)", { count: "exact" },
-        )),
-      ]);
+      const { bibli_livres: books, bibli_etudiants: students, bibli_prets: loans } = await readDashboard(changed);
       if (request !== latestRequest.current) return;
       const newest = (field) => (a, b) => (b[field] || "").localeCompare(a[field] || "");
-      setLivres(books.sort(newest("date_ajout")));
-      setEtudiants(students.sort(newest("date_inscription")));
-      setPrets(loans.sort(newest("date_pret")));
+      setLivres([...books].sort(newest("date_ajout")));
+      setEtudiants([...students].sort(newest("date_inscription")));
+      setPrets(attachLoanDetails(loans, books, students).sort(newest("date_pret")));
       setError("");
       setLastUpdated(new Date());
-    } catch (err) {
-      if (request === latestRequest.current) setError("Impossible de charger le tableau de bord : " + err.message);
+    } catch {
+      if (request === latestRequest.current) setError("Impossible de charger le tableau de bord. Clique sur Actualiser pour réessayer.");
     } finally {
       if (request === latestRequest.current) {
         setLoading(false);
         setRefreshing(false);
       }
     }
-  };
+  }, [readDashboard]);
+
+  useEffect(() => {
+    fetchDashboard();
+    const invalidate = () => {
+      latestRequest.current++;
+      exportJob.current?.controller.abort();
+    };
+    return invalidate;
+  }, [fetchDashboard]);
+  useRealtimeTables([
+    ...(seeBooks ? ["bibli_livres"] : []),
+    ...(seeStudents ? ["bibli_etudiants"] : []),
+    ...(seeLoans ? ["bibli_prets"] : []),
+  ], changed => fetchDashboard(true, changed));
 
   // ---------- Computed Stats ----------
-  const pretsEnCours = prets.filter((p) => !p.rendu);
-  const retards = pretsEnCours.filter((p) => getPretStatut(p) === "en_retard");
-  const dayKey = libraryDay();
-  const pretsCeMois = prets.filter((p) => p.date_pret?.slice(0, 7) === dayKey.slice(0, 7));
-  const livresDisponibles = livres.filter(
-    (l) =>
-      (l.statut || (l.disponible ? "disponible" : "emprunte")) === "disponible",
-  );
-  const totalExemplaires = livres.reduce((total, livre) => total + (livre.nb_exemplaires ?? 1), 0);
+  const dayKey = useLibraryDay();
+  const { pretsEnCours, retards, pretsCeMois, prochainsRetours, rappelsDuJour, topLivres, topLecteurs } =
+    useMemo(() => dashboardLoans(prets, dayKey), [prets, dayKey]);
+  const livresDisponibles = useMemo(() => livres.filter(l =>
+    (l.statut || (l.disponible ? "disponible" : "emprunte")) === "disponible",
+  ), [livres]);
+  const totalExemplaires = useMemo(() =>
+    livres.reduce((total, livre) => total + (livre.nb_exemplaires ?? 1), 0), [livres]);
   const tauxOccupation =
     totalExemplaires > 0
       ? Math.round((pretsEnCours.length / totalExemplaires) * 100)
@@ -149,38 +175,10 @@ export default function Dashboard() {
     tauxOccupation,
   };
 
-  // ---------- Prochains retours & rappels ----------
-  const prochainsRetours = useMemo(() => {
-    const end = shiftDay(dayKey, 3);
-    return prets.filter((p) => !p.rendu && loanEndDay(p) >= dayKey && loanEndDay(p) <= end)
-      .sort((a, b) => loanEndDay(a).localeCompare(loanEndDay(b)))
-      .slice(0, 5);
-  }, [prets, dayKey]);
-
-  const rappelsDuJour = prets.filter((p) => !p.rendu && p.date_rappel?.slice(0, 10) === dayKey);
   const chartData = useMemo(() => loanSeries(prets, periodFilter, dayKey)
     .map(row => ({ label: row.name, count: row.prêts })), [prets, periodFilter, dayKey]);
 
-  const topLivresMap = new Map();
-  for (const p of prets) {
-    const titre = livreOf(p)?.titre;
-    if (!titre) continue;
-    if (!topLivresMap.has(p.livre_id)) topLivresMap.set(p.livre_id, { id: p.livre_id, titre, count: 0 });
-    topLivresMap.get(p.livre_id).count++;
-  }
-  const topLivres = [...topLivresMap.values()]
-    .sort((a,b) => b.count - a.count)
-    .slice(0, 5)
-    .map(book => ({ ...book, titre: book.titre.length > 25 ? book.titre.slice(0, 22) + "…" : book.titre }));
-
-  const categoriesMap = new Map();
-  livres.forEach(({ categorie }) => {
-    const name = categorie?.trim() || "Non classé";
-    categoriesMap.set(name, (categoriesMap.get(name) || 0) + 1);
-  });
-  const categoriesData = [...categoriesMap]
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "fr"))
-    .map(([name, value]) => ({ name, value }));
+  const categoriesData = useMemo(() => countCategories(livres), [livres]);
   const categoryBreakdown = categoriesData.length ? (
     <ul
       aria-label="Répartition des livres par catégorie"
@@ -206,86 +204,82 @@ export default function Dashboard() {
     <p className="text-sm text-biblio-muted">Aucune catégorie définie</p>
   );
 
-  const lecteurMap = {};
-  prets.forEach((p) => {
-    const etudiant = etudiantOf(p);
-    if (etudiant) {
-      const k = p.etudiant_id;
-      if (!lecteurMap[k])
-        lecteurMap[k] = {
-          nom: `${etudiant.prenom} ${etudiant.nom}`,
-          count: 0,
-        };
-      lecteurMap[k].count++;
-    }
-  });
-  const topLecteurs = Object.values(lecteurMap)
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 5);
-
   // ---------- Export ----------
-  const handleExport = async (format) => {
-    try {
-      const filename = `${exportType}_${libraryDay()}`;
-      if (exportType === "bibli_livres") {
-        const data = await readAllRows(() => supabase.from("bibli_livres").select(
-          "id,isbn,titre,auteur,editeur,annee,langue,categorie,statut,disponible,emplacement,nb_exemplaires,date_ajout", { count: "exact" },
-        ));
-        const rows = (data || []).map((l) => ({
-          ISBN: l.isbn,
-          Titre: l.titre,
-          Auteur: l.auteur || "",
-          Editeur: l.editeur || "",
-          Annee: l.annee || "",
-          Langue: l.langue || "",
-          Categorie: l.categorie || "",
-          Statut: l.statut || (l.disponible ? "disponible" : "emprunte"),
-          Emplacement: formatShelfLocation(l.emplacement) || "",
-          Exemplaires: l.nb_exemplaires || 1,
-          "Date ajout": new Date(l.date_ajout).toLocaleDateString("fr-FR"),
-        }));
-        if (format === "csv") exportCSV(rows, filename);
-        else if (format === "excel") exportExcel(rows, filename, "Livres");
-        else exportJSON(rows, filename);
-      } else {
-        const data = await readAllRows(() => supabase
-          .from("bibli_prets")
-          .select("id,date_pret,date_retour_prevue,notes,statut,rendu,livres:bibli_livres(titre,isbn),etudiants:bibli_etudiants(nom,prenom,email)", { count: "exact" })
-          .eq("rendu", false));
-        const rows = (data || []).map((p) => ({
-          Livre: livreOf(p)?.titre || "",
-          ISBN: livreOf(p)?.isbn || "",
-          Etudiant: etudiantOf(p)
-            ? `${etudiantOf(p).prenom} ${etudiantOf(p).nom}`
-            : "",
-          Email: etudiantOf(p)?.email || "",
-          "Date de prêt": formatDate(p.date_pret),
-          "Retour prévu": p.date_retour_prevue
-            ? formatDate(p.date_retour_prevue)
-            : "-",
-          Statut: getPretStatut(p),
-          Notes: p.notes || "",
-        }));
-        if (format === "csv") exportCSV(rows, filename);
-        else if (format === "excel") exportExcel(rows, filename, "Prets");
-        else exportJSON(rows, filename);
-      }
-    } catch (err) {
-      setError("Erreur export : " + err.message);
+  function handleExport(format) {
+    if (exportJob.current) return exportJob.current.promise;
+    const controller = new AbortController();
+    const promise = exportFile(format, controller.signal)
+      .finally(() => { exportJob.current = null; });
+    exportJob.current = { controller, promise };
+    return promise;
+  }
+
+  async function exportFile(format, signal) {
+    if (!(exportType === "bibli_livres" && seeBooks) && !(exportType === "bibli_prets" && seeLoans)) {
+      throw new Error("Export non autorisé.");
     }
-  };
+    const filename = `${exportType}_${libraryDay()}`;
+    if (exportType === "bibli_livres") {
+      const data = await readAllRows(() => supabase.from("bibli_livres").select(
+        "id,isbn,titre,auteur,editeur,annee,langue,categorie,statut,disponible,emplacement,nb_exemplaires,date_ajout", { count: "exact" },
+      ).abortSignal(signal));
+      if (signal.aborted) return;
+      if (!data?.length) throw new Error("Aucun livre à exporter.");
+      const rows = data.map((l) => ({
+        ISBN: l.isbn,
+        Titre: l.titre,
+        Auteur: l.auteur || "",
+        Editeur: l.editeur || "",
+        Annee: l.annee || "",
+        Langue: l.langue || "",
+        Categorie: l.categorie || "",
+        Statut: l.statut || (l.disponible ? "disponible" : "emprunte"),
+        Emplacement: formatShelfLocation(l.emplacement) || "",
+        Exemplaires: l.nb_exemplaires || 1,
+        "Date ajout": formatDate(l.date_ajout),
+      }));
+      if (format === "csv") exportCSV(rows, filename);
+      else if (format === "excel") exportExcel(rows, filename, "Livres");
+      else exportJSON(rows, filename);
+    } else {
+      const data = await readAllRows(() => supabase
+        .from("bibli_prets")
+        .select("id,date_pret,date_retour_prevue,notes,statut,rendu,livres:bibli_livres(titre,isbn),etudiants:bibli_etudiants(nom,prenom,email)", { count: "exact" })
+        .eq("rendu", false).abortSignal(signal));
+      if (signal.aborted) return;
+      if (!data?.length) throw new Error("Aucun prêt en cours à exporter.");
+      const rows = data.map((p) => ({
+        Livre: livreOf(p)?.titre || "",
+        ISBN: livreOf(p)?.isbn || "",
+        Etudiant: etudiantOf(p)
+          ? `${etudiantOf(p).prenom} ${etudiantOf(p).nom}`
+          : "",
+        Email: etudiantOf(p)?.email || "",
+        "Date de prêt": formatDate(p.date_pret),
+        "Retour prévu": p.date_retour_prevue
+          ? formatDate(p.date_retour_prevue)
+          : "-",
+        Statut: getPretStatut(p, dayKey),
+        Notes: p.notes || "",
+      }));
+      if (format === "csv") exportCSV(rows, filename);
+      else if (format === "excel") exportExcel(rows, filename, "Prets");
+      else exportJSON(rows, filename);
+    }
+  }
 
   // ---------- Detail Panels ----------
   const renderDetailPanel = () => {
     if (!activeCard) return null;
     const statusColors = {
       en_cours: "bg-yellow-500/20 text-yellow-400",
-      retourne: "bg-green-500/20 text-green-400",
+      retourné: "bg-green-500/20 text-green-400",
       en_retard: "bg-red-500/20 text-red-400",
       perdu: "bg-red-500/20 text-red-400",
     };
+    // Éviter de créer les tableaux et de formater les dates des cinq volets fermés.
     const panels = {
-      livres: (
+      livres: () => (
         <div className="space-y-5">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold flex items-center gap-2">
@@ -293,6 +287,7 @@ export default function Dashboard() {
               Catalogue
             </h3>
             <button
+              aria-label="Fermer le détail"
               onClick={() => setActiveCard(null)}
               className="text-biblio-muted hover:text-biblio-text"
             >
@@ -337,7 +332,7 @@ export default function Dashboard() {
           </div>
         </div>
       ),
-      disponibles: (
+      disponibles: () => (
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold flex items-center gap-2">
@@ -345,13 +340,14 @@ export default function Dashboard() {
               disponibles ({livresDisponibles.length})
             </h3>
             <button
+              aria-label="Fermer le détail"
               onClick={() => setActiveCard(null)}
               className="text-biblio-muted hover:text-biblio-text"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
-          <div tabIndex={0} className="overflow-x-auto">
+          <div tabIndex={0} role="region" aria-label="Titres disponibles" className="overflow-x-auto">
             <table className="w-full text-left">
               <thead>
                 <tr className="border-b border-white/10">
@@ -390,7 +386,7 @@ export default function Dashboard() {
           </div>
         </div>
       ),
-      empruntes: (
+      empruntes: () => (
         <div className="space-y-5">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold flex items-center gap-2">
@@ -398,6 +394,7 @@ export default function Dashboard() {
               ({pretsEnCours.length})
             </h3>
             <button
+              aria-label="Fermer le détail"
               onClick={() => setActiveCard(null)}
               className="text-biblio-muted hover:text-biblio-text"
             >
@@ -456,7 +453,7 @@ export default function Dashboard() {
           </div>
         </div>
       ),
-      etudiants: (
+      etudiants: () => (
         <div className="space-y-5">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold flex items-center gap-2">
@@ -464,6 +461,7 @@ export default function Dashboard() {
               {etudiants.length})
             </h3>
             <button
+              aria-label="Fermer le détail"
               onClick={() => setActiveCard(null)}
               className="text-biblio-muted hover:text-biblio-text"
             >
@@ -491,42 +489,40 @@ export default function Dashboard() {
                     </div>
                     {e.date_inscription && (
                       <span className="text-xs text-biblio-muted">
-                        {new Date(e.date_inscription).toLocaleDateString(
-                          "fr-FR",
-                        )}
+                        {formatDate(e.date_inscription)}
                       </span>
                     )}
                   </div>
                 ))}
               </div>
             </div>
-            <div>
+            {seeLoans && <div>
               <p className="text-sm font-medium text-biblio-muted mb-3">
                 Top lecteurs
               </p>
               <div className="space-y-2">
                 {topLecteurs.map((l, i) => (
-                  <div key={l.nom} className="flex items-center gap-2">
+                  <div key={l.id} className="flex items-center gap-2">
                     <span className="text-xs text-biblio-muted w-4">
                       {i + 1}
                     </span>
                     <span className="text-sm flex-1">{l.nom}</span>
                     <span className="text-xs px-2 py-0.5 rounded-full bg-biblio-success/20 text-biblio-success">
-                      {l.count} pret{l.count !== 1 ? "s" : ""}
+                      {l.count} prêt{l.count !== 1 ? "s" : ""}
                     </span>
                   </div>
                 ))}
                 {topLecteurs.length === 0 && (
                   <p className="text-sm text-biblio-muted">
-                    Pas encore de donnees
+                    Pas encore de données
                   </p>
                 )}
               </div>
-            </div>
+            </div>}
           </div>
         </div>
       ),
-      retards: (
+      retards: () => (
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold flex items-center gap-2">
@@ -534,6 +530,7 @@ export default function Dashboard() {
               retard ({retards.length})
             </h3>
             <button
+              aria-label="Fermer le détail"
               onClick={() => setActiveCard(null)}
               className="text-biblio-muted hover:text-biblio-text"
             >
@@ -545,7 +542,7 @@ export default function Dashboard() {
               Aucun pret en retard. Tout est en ordre !
             </p>
           ) : (
-            <div tabIndex={0} className="overflow-x-auto">
+            <div tabIndex={0} role="region" aria-label="Prêts en retard" className="overflow-x-auto">
               <table className="w-full text-left">
                 <thead>
                   <tr className="border-b border-white/10">
@@ -576,18 +573,11 @@ export default function Dashboard() {
                         {formatDate(p.date_pret)}
                       </td>
                       <td className="px-3 py-2 text-sm text-biblio-muted">
-                        {p.date_retour_prevue
-                          ? formatDate(p.date_retour_prevue)
-                          : formatDate(
-                              new Date(
-                                new Date(p.date_pret).getTime() +
-                                  30 * 86400000,
-                              ).toISOString(),
-                            )}
+                        {formatDate(loanEndDay(p))}
                       </td>
                       <td className="px-3 py-2">
                         <span className="text-xs px-2 py-1 rounded-full bg-biblio-danger/20 text-biblio-danger font-medium">
-                          +{joursRetard(p)} j
+                          +{joursRetard(p, dayKey)} j
                         </span>
                       </td>
                     </tr>
@@ -598,7 +588,7 @@ export default function Dashboard() {
           )}
         </div>
       ),
-      mois: (
+      mois: () => (
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold flex items-center gap-2">
@@ -606,6 +596,7 @@ export default function Dashboard() {
               ({pretsCeMois.length})
             </h3>
             <button
+              aria-label="Fermer le détail"
               onClick={() => setActiveCard(null)}
               className="text-biblio-muted hover:text-biblio-text"
             >
@@ -617,7 +608,7 @@ export default function Dashboard() {
               Aucun pret ce mois.
             </p>
           ) : (
-            <div tabIndex={0} className="overflow-x-auto">
+            <div tabIndex={0} role="region" aria-label="Prêts du mois" className="overflow-x-auto">
               <table className="w-full text-left">
                 <thead>
                   <tr className="border-b border-white/10">
@@ -639,7 +630,7 @@ export default function Dashboard() {
                 </thead>
                 <tbody>
                   {pretsCeMois.map((p) => {
-                    const s = getPretStatut(p);
+                    const s = getPretStatut(p, dayKey);
                     return (
                       <tr key={p.id} className="border-b border-white/5">
                         <td className="px-3 py-2 text-sm">
@@ -654,11 +645,7 @@ export default function Dashboard() {
                           {formatDate(p.date_pret)}
                         </td>
                         <td className="px-3 py-2 text-sm text-biblio-muted">
-                          {p.date_retour_prevue
-                            ? new Date(p.date_retour_prevue).toLocaleDateString(
-                                "fr-FR",
-                              )
-                            : "-"}
+                          {formatDate(loanEndDay(p))}
                         </td>
                         <td className="px-3 py-2">
                           <span
@@ -680,7 +667,7 @@ export default function Dashboard() {
 
     return (
       <div className="bg-biblio-card rounded-xl border border-biblio-accent/40 p-6">
-        {panels[activeCard]}
+        {panels[activeCard]?.()}
       </div>
     );
   };
@@ -706,16 +693,16 @@ export default function Dashboard() {
             Vue d&apos;ensemble de la bibliothèque
           </p>
         </div>
-        <div className="flex gap-3">
+        <div className="flex flex-wrap gap-3">
           <button
-            onClick={fetchDashboard}
+            onClick={() => fetchDashboard(true)}
             disabled={loading || refreshing}
             className="px-4 py-2 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg text-sm font-medium transition-colors flex items-center gap-2 disabled:opacity-60"
           >
             <RefreshCw className={`w-4 h-4 ${loading || refreshing ? "animate-spin" : ""}`} />
             Actualiser
           </button>
-          <button
+          {seeBooks && <button
             onClick={() => {
               setExportType("bibli_livres");
               setShowExportModal(true);
@@ -723,8 +710,8 @@ export default function Dashboard() {
             className="px-4 py-2 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg text-sm font-medium transition-colors flex items-center gap-2"
           >
             <Download className="w-4 h-4" /> Export livres
-          </button>
-          <button
+          </button>}
+          {seeLoans && <button
             onClick={() => {
               setExportType("bibli_prets");
               setShowExportModal(true);
@@ -732,27 +719,29 @@ export default function Dashboard() {
             className="px-4 py-2 bg-white/10 hover:bg-white/20 text-biblio-text rounded-lg text-sm font-medium transition-colors flex items-center gap-2"
           >
             <Download className="w-4 h-4" /> Export prêts
-          </button>
+          </button>}
         </div>
       </div>
 
-      <div className="flex items-center gap-2 text-xs text-biblio-muted -mt-4">
-        <span className={`h-2 w-2 rounded-full ${refreshing ? "bg-biblio-warning animate-pulse" : "bg-biblio-success"}`} />
+      <div role="status" className="flex items-center gap-2 text-xs text-biblio-muted -mt-4">
+        <span className={`h-2 w-2 rounded-full ${error ? "bg-biblio-danger" : refreshing ? "bg-biblio-warning animate-pulse" : "bg-biblio-success"}`} />
         {refreshing
           ? "Synchronisation en cours…"
           : lastUpdated
-            ? `Synchronisé à ${lastUpdated.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}`
-            : "Synchronisation active"}
+            ? `Synchronisé à ${lastUpdated.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Brussels" })}`
+            : "Synchronisation indisponible"}
       </div>
 
       {error && (
-        <div className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm">
+        <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm">
           {error}
         </div>
       )}
 
-      {/* 7 stat cards - all clickable */}
+      {!seeLoans && <p className="text-sm text-biblio-muted">Votre accès limite les indicateurs affichés.</p>}
+      {lastUpdated && <>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+        {seeBooks && <>
         <StatCard
           icon={BookOpen}
           label="Titres au catalogue"
@@ -772,6 +761,8 @@ export default function Dashboard() {
             setActiveCard(activeCard === "disponibles" ? null : "disponibles")
           }
         />
+        </>}
+        {seeLoans && <>
         <StatCard
           icon={BookX}
           label="Exemplaires empruntés"
@@ -788,7 +779,8 @@ export default function Dashboard() {
           value={`${stats.tauxOccupation}%`}
           color="text-biblio-accent"
         />
-        <StatCard
+        </>}
+        {seeStudents && <StatCard
           icon={Users}
           label="Étudiants inscrits"
           value={stats.totalEtudiants}
@@ -796,7 +788,8 @@ export default function Dashboard() {
           onClick={() =>
             setActiveCard(activeCard === "etudiants" ? null : "etudiants")
           }
-        />
+        />}
+        {seeLoans && <>
         <StatCard
           icon={AlertTriangle}
           label="Prêts en retard"
@@ -815,6 +808,7 @@ export default function Dashboard() {
           active={activeCard === "mois"}
           onClick={() => setActiveCard(activeCard === "mois" ? null : "mois")}
         />
+        </>}
       </div>
 
       {/* Detail Panel */}
@@ -822,7 +816,7 @@ export default function Dashboard() {
 
       {/* Charts row */}
       <div className="grid min-w-0 grid-cols-1 xl:grid-cols-3 gap-6">
-        <div className="min-w-0 xl:col-span-2 bg-biblio-card rounded-xl border border-white/10 p-5 sm:p-6">
+        {seeLoans && <div className="min-w-0 xl:col-span-2 bg-biblio-card rounded-xl border border-white/10 p-5 sm:p-6">
           <div className="flex items-center justify-between flex-wrap gap-3 mb-5">
             <h2 className="dashboard-chart-title flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-biblio-accent" /> Prêts par
@@ -866,14 +860,14 @@ export default function Dashboard() {
               <Bar {...chartAnimation} dataKey="count" fill="var(--color-biblio-accent)" radius={[4, 4, 0, 0]} />
             </BarChart>
           </ResponsiveContainer>
-        </div>
+        </div>}
 
-        <div className="min-w-0 bg-biblio-card rounded-xl border border-white/10 p-5 sm:p-6">
+        {seeBooks && <div className="min-w-0 bg-biblio-card rounded-xl border border-white/10 p-5 sm:p-6">
           <h2 className="dashboard-chart-title mb-4 flex items-center gap-2">
             <Tag className="w-4 h-4 shrink-0 text-biblio-accent" /> Livres par catégorie
           </h2>
           {categoryBreakdown}
-        </div>
+        </div>}
       </div>
 
       {/* Top livres horizontal bar */}
@@ -926,7 +920,7 @@ export default function Dashboard() {
             <AlertTriangle className="w-4 h-4 text-biblio-danger" /> Prêts en
             retard - Action requise ({retards.length})
           </h2>
-          <div tabIndex={0} className="overflow-x-auto">
+          <div tabIndex={0} role="region" aria-label="Retards à traiter" className="overflow-x-auto">
             <table className="w-full text-left">
               <thead>
                 <tr className="border-b border-white/10">
@@ -955,17 +949,11 @@ export default function Dashboard() {
                       {formatDate(p.date_pret)}
                     </td>
                     <td className="px-4 py-3 text-sm text-biblio-muted">
-                      {p.date_retour_prevue
-                        ? formatDate(p.date_retour_prevue)
-                        : formatDate(
-                            new Date(
-                              new Date(p.date_pret).getTime() + 30 * 86400000,
-                            ).toISOString(),
-                          )}
+                      {formatDate(loanEndDay(p))}
                     </td>
                     <td className="px-4 py-3">
                       <span className="text-xs px-2 py-1 rounded-full bg-biblio-danger/20 text-biblio-danger font-medium">
-                        +{joursRetard(p)} jours
+                        +{joursRetard(p, dayKey)} jours
                       </span>
                     </td>
                   </tr>
@@ -990,11 +978,6 @@ export default function Dashboard() {
               </h2>
               <div className="space-y-3">
                 {prochainsRetours.map((p) => {
-                  const retourDate = p.date_retour_prevue
-                    ? new Date(p.date_retour_prevue)
-                    : new Date(
-                        new Date(p.date_pret).getTime() + 30 * 86400000,
-                      );
                   return (
                     <div
                       key={p.id}
@@ -1011,7 +994,7 @@ export default function Dashboard() {
                         </p>
                       </div>
                       <span className="text-xs px-2 py-1 rounded-full bg-biblio-warning/20 text-biblio-warning shrink-0">
-                        {formatDate(retourDate.toISOString())}
+                        {formatDate(loanEndDay(p))}
                       </span>
                     </div>
                   );
@@ -1054,6 +1037,7 @@ export default function Dashboard() {
         </div>
       )}
 
+      </>}
       <AnimatePresence>
         {showExportModal && (
           <ExportModal

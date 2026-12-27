@@ -1,3 +1,4 @@
+import { useRef, useState } from "react";
 import PropTypes from "prop-types";
 import MotionOverlay from "./MotionOverlay";
 import { X, AlertTriangle } from "lucide-react";
@@ -19,12 +20,26 @@ export default function ConfirmModal({
   onCancel,
   danger = false,
 }) {
+  const submitting = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const confirm = async () => {
+    if (submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    try {
+      await onConfirm();
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  };
+
   return (
     <MotionOverlay className="fixed inset-0 z-50 flex items-center justify-center p-4">
       {/* Backdrop */}
       <div
         className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-        onClick={onCancel}
+        onClick={busy ? undefined : onCancel}
       />
 
       {/* Modale */}
@@ -32,7 +47,7 @@ export default function ConfirmModal({
         {/* Close */}
         <button
           type="button" aria-label="Fermer la confirmation"
-          onClick={onCancel}
+          onClick={onCancel} disabled={busy}
           className="absolute top-4 right-4 text-biblio-muted hover:text-biblio-text transition-colors"
         >
           <X className="w-5 h-5" />
@@ -56,13 +71,13 @@ export default function ConfirmModal({
         {/* Boutons */}
         <div className="flex gap-3 justify-end pt-2">
           <button type="button"
-            onClick={onCancel}
+            onClick={onCancel} disabled={busy}
             className="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-biblio-text text-sm font-medium transition-colors"
           >
             Annuler
           </button>
           <button type="button"
-            onClick={onConfirm}
+            onClick={confirm} disabled={busy} aria-busy={busy}
             className={`px-4 py-2 rounded-lg text-white text-sm font-medium transition-colors ${
               danger
                 ? "bg-biblio-danger hover:bg-biblio-danger/80"

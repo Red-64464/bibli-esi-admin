@@ -59,6 +59,20 @@ export default function RechercheGlobale() {
     }
   }, [can]);
 
+  const retrying = useRef(null);
+  const retrySearch = async () => {
+    // Une relance lente du terme précédent ne doit pas bloquer la recherche actuelle.
+    if (retrying.current === searchRequest.current || loading || !error || query !== initialQ) return;
+    const search = doSearch(initialQ);
+    const id = searchRequest.current;
+    retrying.current = id;
+    try {
+      await search;
+    } finally {
+      if (retrying.current === id) retrying.current = null;
+    }
+  };
+
   useRealtimeTables(["bibli_livres", "bibli_etudiants", "bibli_prets"], () => doSearch(initialQ));
   useEffect(() => {
     doSearch(initialQ);
@@ -94,6 +108,11 @@ export default function RechercheGlobale() {
           type="text"
           value={query}
           onChange={(e) => { typed.current = true; setQuery(e.target.value); }}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || event.repeat || event.nativeEvent.isComposing) return;
+            if (query !== initialQ) setSearchParams(query ? { q: query } : {}, { replace: true });
+            else retrySearch();
+          }}
           placeholder="Rechercher un livre, un étudiant, un prêt… (Ctrl+K)"
           autoFocus
           className="w-full pl-12 pr-4 py-4 bg-biblio-card border border-white/10 rounded-xl text-biblio-text placeholder-biblio-muted focus:outline-none focus:ring-2 focus:ring-biblio-accent text-base"
@@ -103,10 +122,11 @@ export default function RechercheGlobale() {
         )}
       </div>
 
-      {error && (
-        <div className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
+      {error && query === initialQ && (
+        <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex flex-wrap items-center gap-2 break-words">
           <AlertCircle className="w-4 h-4 shrink-0" />
-          {error}
+          <span className="min-w-0 flex-1">{error}</span>
+          <button type="button" className="underline min-h-11" disabled={loading} onClick={retrySearch}>Réessayer</button>
         </div>
       )}
 
@@ -116,13 +136,13 @@ export default function RechercheGlobale() {
           {totalResults === 0 ? (
             <div className="text-center py-12 text-biblio-muted">
               Aucun résultat pour &laquo; {initialQ} &raquo;
-                {Object.values(results).some(rows => rows.length === 10) && " · 10 résultats maximum par section"}
             </div>
           ) : (
             <div className="space-y-6">
               <p className="text-sm text-biblio-muted">
                 {totalResults} résultat{totalResults !== 1 ? "s" : ""} pour{" "}
-                &laquo; {debouncedQuery} &raquo;
+                &laquo; {initialQ} &raquo;
+                {Object.values(results).some(rows => rows.length === 10) && " · 10 résultats maximum par section"}
               </p>
 
               {/* Livres */}
@@ -203,7 +223,7 @@ export default function RechercheGlobale() {
                     return (
                       <Link
                         key={p.id}
-                        to={`/prets?statut=tous&q=${encodeURIComponent(p.livres?.isbn || p.livres?.titre || "")}`}
+                        to={`/prets?statut=tous&pret=${encodeURIComponent(p.id)}`}
                         className="flex items-center justify-between px-4 py-3 hover:bg-white/5 transition-colors"
                       >
                         <div className="min-w-0">

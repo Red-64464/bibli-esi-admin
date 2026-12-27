@@ -6,29 +6,13 @@ const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 const googleBooksApiKey = Deno.env.get("GOOGLE_BOOKS_API_KEY");
 const openaiApiKey = Deno.env.get("BIBLIESI_OPENAI_API_KEY");
 const contactEmail = Deno.env.get("BIBLIESI_CONTACT_EMAIL");
-const allowedOrigin = "https://bibliesi-admin.75.119.140.201.nip.io";
-const rateLimits = new Map<string, { count: number; resetAt: number }>();
-const aiRateLimits = new Map<string, { count: number; resetAt: number }>();
+import { preflight, readObject, reply, takeQuota } from "../_shared/bibliesi.ts";
 
 type Book = Record<string, string | number | null>;
 
-function headers(request: Request) {
-  const origin = request.headers.get("origin");
-  return {
-    "Access-Control-Allow-Origin": origin === allowedOrigin ? origin : allowedOrigin,
-    "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Content-Type": "application/json; charset=utf-8",
-    Vary: "Origin",
-  };
-}
-
-function reply(request: Request, status: number, body: Record<string, unknown>) {
-  return new Response(JSON.stringify(body), { status, headers: headers(request) });
-}
 
 function normalizeIsbn(value: string) {
-  const isbn = String(value || "").replace(/[-\s]/g, "").toUpperCase();
+  const isbn = String(value || "").replace(/[\p{Pd}\s]/gu, "").toUpperCase();
   if (/^97[89]\d{10}$/.test(isbn)) {
     const total = [...isbn].slice(0, 12).reduce((sum, digit, index) => sum + Number(digit) * (index % 2 === 0 ? 1 : 3), 0);
     return (10 - (total % 10)) % 10 === Number(isbn[12]) ? isbn : null;
@@ -47,6 +31,32 @@ function isbn13(value: string) {
   const base = `978${isbn.slice(0, 9)}`;
   const sum = [...base].reduce((total, digit, index) => total + Number(digit) * (index % 2 === 0 ? 1 : 3), 0);
   return `${base}${(10 - sum % 10) % 10}`;
+}
+
+function shortIsbn(isbn: string) {
+  if (!isbn.startsWith("978")) return "";
+  const base = isbn.slice(3, 12);
+  const sum = [...base].reduce((total, digit, index) => total + Number(digit) * (10 - index), 0);
+  const digit = (11 - sum % 11) % 11;
+  return base + (digit === 10 ? "X" : String(digit));
+}
+
+const ambiguous = Symbol("notices incompatibles");
+function hasOtherISBN(codes: string[], isbn: string) {
+  return codes.some(raw => {
+    const code = isbn13(raw);
+    return code !== null && code !== isbn;
+  });
+}
+function editionsDisagree(books: Array<Book | null>) {
+  const clean = (s: unknown) => String(s || "").normalize("NFD").toLowerCase()
+    .replace(/\p{M}/gu, "").replaceAll("œ", "oe").replace(/[^\p{L}\d]+/gu, " ").trim();
+  const candidates = books.filter((b): b is Book => Boolean(b));
+  const titles = candidates.map(b => clean(b.titre));
+  const years = new Set(candidates.map(b => String(b.annee || "")).filter(y => /^\d{4}$/.test(y)));
+  if (years.size > 1) return true;
+  return titles.some((s, i) => titles.slice(i + 1).some(t =>
+    s !== t && !s.startsWith(t + " ") && !t.startsWith(s + " ")));
 }
 
 function language(code = "") {
@@ -85,8 +95,10 @@ async function googleByIsbn(isbn: string) {
   const key = googleBooksApiKey ? `&key=${encodeURIComponent(googleBooksApiKey)}` : "";
   const response = await safeFetch(`https://www.googleapis.com/books/v1/volumes?q=isbn:${encodeURIComponent(isbn)}&maxResults=5${key}`);
   const items = (await response.json())?.items || [];
-  const matched = items.find((item: any) => item.volumeInfo?.industryIdentifiers?.some((id: any) => isbn13(id.identifier || "") === isbn13(isbn)));
-  return googleBook(matched, isbn);
+  const matched = items.filter((item: any) => item.volumeInfo?.industryIdentifiers?.some((id: any) => isbn13(id.identifier || "") === isbn));
+  if (matched.some((item: any) => hasOtherISBN(item.volumeInfo.industryIdentifiers.map((id: any) => id.identifier), isbn))) return ambiguous;
+  const choices: Book[] = matched.map((item: any) => googleBook(item, isbn)).filter(Boolean);
+  return editionsDisagree(choices) ? ambiguous : choices[0] || null;
 }
 
 async function googleByTitle(query: string): Promise<Book[]> {
@@ -96,13 +108,14 @@ async function googleByTitle(query: string): Promise<Book[]> {
   return items.map((item: any) => googleBook(item)).filter(Boolean) as Book[];
 }
 
-async function openLibraryByIsbn(isbn: string): Promise<Book | null> {
+async function openLibraryByIsbn(isbn: string): Promise<Book | null | typeof ambiguous> {
   const userAgent = contactEmail ? `BiblESI/1.0 (${contactEmail})` : "BiblESI/1.0";
   const response = await safeFetch(`https://openlibrary.org/api/books?bibkeys=ISBN:${encodeURIComponent(isbn)}&format=json&jscmd=data`, { headers: { "User-Agent": userAgent } });
   const entry = response ? (await response.json())?.[`ISBN:${isbn}`] : null;
   if (!entry?.title?.trim()) return null;
   const identifiers = [...(entry.identifiers?.isbn_10 || []), ...(entry.identifiers?.isbn_13 || [])];
   if (identifiers.length && !identifiers.some((value: string) => isbn13(value) === isbn)) return null;
+  if (hasOtherISBN(identifiers, isbn)) return ambiguous;
   return { isbn, titre: entry.title || "", auteur: entry.authors?.map((author: any) => author.name).join(", ") || "", editeur: entry.publishers?.[0]?.name || "", couverture_url: entry.cover?.large || entry.cover?.medium || entry.cover?.small || "", annee: entry.publish_date?.match(/\d{4}/)?.[0] || "", resume: typeof entry.notes === "string" ? entry.notes : entry.notes?.value || "", langue: language(entry.languages?.[0]?.key?.split("/").pop()), categorie: entry.subjects?.[0]?.name || "Autre" };
 }
 
@@ -125,26 +138,38 @@ async function openLibraryByTitle(query: string): Promise<Book[]> {
   });
 }
 
-async function bnfByIsbn(isbn: string): Promise<Book | null> {
-  const query = encodeURIComponent(`bib.isbn all "${isbn}"`);
+async function bnfByIsbn(isbn: string): Promise<Book | null | typeof ambiguous> {
+  const query = encodeURIComponent([isbn, shortIsbn(isbn)].filter(Boolean)
+    .map(code => 'bib.isbn all "' + code + '"').join(" or "));
   const response = await safeFetch(`https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query=${query}&recordSchema=dublincore&maximumRecords=1`);
   const xml = response ? await response.text() : "";
-  if (!/<[^>]*numberOfRecords[^>]*>[1-9]/.test(xml)) return null;
+  const count = Number(xml.match(/<(?:\w+:)?numberOfRecords\b[^>]*>\s*(\d+)/i)?.[1]);
+  if (count > 1) return ambiguous;
+  if (count !== 1) return null;
   const first = (tag: string) => stripXml(xml.match(new RegExp(`<[^>]*:${tag}[^>]*>([\\s\\S]*?)<\\/[^>]*:${tag}>`, "i"))?.[1] || "");
   const all = (tag: string) => [...xml.matchAll(new RegExp(`<[^>]*:${tag}[^>]*>([\\s\\S]*?)<\\/[^>]*:${tag}>`, "gi"))].map((match) => stripXml(match[1])).filter(Boolean);
   if (!first("title")) return null;
-  const creator = first("creator").replace(/\s*\([^)]*\)\s*/g, "").trim();
-  const author = creator.includes(",") ? creator.split(",").reverse().map((part) => part.trim()).join(" ") : creator;
+  const ids = all("identifier").filter(value => /^ISBN\b/i.test(value)).map(value =>
+    isbn13(value.replace(/^ISBN\s*:?\s*/i, "").split("(")[0].trim()));
+  if (ids.some(code => code && code !== isbn)) return ambiguous;
+  if (!ids.includes(isbn)) return null;
+  const author = all("creator").map(value => {
+    const creator = value.replace(/\s*\([^)]*\)\s*/g, "").replace(/\.\s*(Auteur|Autrice|Éditeur|Directeur)\b.*$/i, "").trim();
+    return creator.includes(",") ? creator.split(",").reverse().map(part => part.trim()).join(" ") : creator;
+  }).filter(Boolean).join(", ");
   const ark = all("identifier").find((value) => value.includes("ark:"))?.match(/ark:\/[^\s"']+/)?.[0];
   return { isbn, titre: first("title").split(/\s+[:/]\s+/)[0].trim(), auteur: author, editeur: first("publisher").replace(/\s*\([^)]+\)\s*$/, ""), couverture_url: ark ? `https://catalogue.bnf.fr/couverture?appName=NE&idArk=ark:/${ark.replace("ark:/", "")}&couverture=1` : "", annee: first("date").match(/\d{4}/)?.[0] || "", resume: "", langue: language(first("language")), categorie: all("subject")[0] || "Autre" };
 }
 
-async function crossrefByIsbn(isbn: string): Promise<Book | null> {
+async function crossrefByIsbn(isbn: string): Promise<Book | null | typeof ambiguous> {
   const response = await safeFetch(`https://api.crossref.org/works?filter=${encodeURIComponent(`isbn:${isbn},type:book`)}&rows=5`, {
     headers: { "User-Agent": contactEmail ? `BiblESI/1.0 (mailto:${contactEmail})` : "BiblESI/1.0" },
   });
   const items = (await response.json())?.message?.items || [];
-  const item = items.find((entry: any) => entry.type === "book" && entry.ISBN?.some((value: string) => isbn13(value) === isbn13(isbn)));
+  const matches = items.filter((entry: any) => entry.type === "book" && entry.ISBN?.some((value: string) => isbn13(value) === isbn));
+  if (matches.some((entry: any) => hasOtherISBN(entry.ISBN, isbn)) ||
+      editionsDisagree(matches.map((entry: any) => ({ titre: entry.title?.[0] })))) return ambiguous;
+  const item = matches[0];
   if (!item?.title?.[0]) return null;
   const authors = (item.author || []).map((author: any) => [author.given, author.family].filter(Boolean).join(" ")).filter(Boolean).join(", ");
   return { isbn, titre: item.title[0], auteur: authors, editeur: item.publisher || "", couverture_url: "", annee: "", resume: "", langue: language(item.language || ""), categorie: "Autre" };
@@ -168,32 +193,6 @@ function uniqueResults(books: Book[]) {
     seen.add(key);
     return true;
   }).slice(0, 8);
-}
-
-function allowRequest(userId: string) {
-  const now = Date.now();
-  const current = rateLimits.get(userId);
-  if (!current || current.resetAt <= now) {
-    rateLimits.set(userId, { count: 1, resetAt: now + 60_000 });
-    return true;
-  }
-  if (current.count >= 20) return false;
-  current.count += 1;
-  return true;
-}
-
-// Les recherches IA sont facturées : limite prudente par utilisateur et par
-// instance. Une limite de projet côté OpenAI reste nécessaire pour un plafond.
-function allowAiRequest(userId: string) {
-  const now = Date.now();
-  const current = aiRateLimits.get(userId);
-  if (!current || current.resetAt <= now) {
-    aiRateLimits.set(userId, { count: 1, resetAt: now + 60_000 });
-    return true;
-  }
-  if (current.count >= 3) return false;
-  current.count += 1;
-  return true;
 }
 
 // Une IA peut affirmer à tort qu'un ISBN est présent sur une page. Vérifier
@@ -233,8 +232,8 @@ async function verifyAiSource(url: string, isbn: string, title: string): Promise
   }
 }
 
-async function aiWebBook(isbn: string, userId: string): Promise<{ book: Book; sources: { title: string; url: string }[] } | null> {
-  if (!openaiApiKey || !allowAiRequest(userId)) return null;
+async function aiWebBook(isbn: string): Promise<{ book: Book; sources: { title: string; url: string }[] } | null> {
+  if (!openaiApiKey) return null;
   const names = ["titre", "auteur", "editeur", "annee", "isbn_source"];
   const properties = Object.fromEntries(names.map((name) => [name, { type: ["string", "null"] }]));
   const controller = new AbortController();
@@ -274,8 +273,19 @@ async function aiWebBook(isbn: string, userId: string): Promise<{ book: Book; so
   }
 }
 
-async function aiReadPhotos(images: string[], userId: string): Promise<{ titre: string; auteur: string } | null> {
-  if (!openaiApiKey || !allowAiRequest(userId)) return null;
+function validPhoto(data: string) {
+  try {
+    const [mime, bytes] = data.split(",");
+    const raw = atob(bytes);
+    if (raw.length < 16) return false;
+    if (mime === "data:image/jpeg;base64") return raw.startsWith("\xff\xd8\xff");
+    if (mime === "data:image/png;base64") return raw.startsWith("\x89PNG\r\n\x1a\n");
+    return mime === "data:image/webp;base64" && raw.startsWith("RIFF") && raw.slice(8,12) === "WEBP";
+  } catch { return false; }
+}
+
+async function aiReadPhotos(images: string[]): Promise<{ titre: string; auteur: string } | null> {
+  if (!openaiApiKey) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 35_000);
   try {
@@ -305,38 +315,41 @@ async function aiReadPhotos(images: string[], userId: string): Promise<{ titre: 
 }
 
 Deno.serve(async (request) => {
-  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: headers(request) });
+  const early = preflight(request);
+  if (early) return early;
   if (request.method !== "POST" || !supabaseUrl || !anonKey || !serviceRoleKey) return reply(request, 400, { error: "Requête ou configuration invalide." });
   const token = request.headers.get("authorization");
   if (!token?.startsWith("Bearer ")) return reply(request, 401, { error: "Connexion requise." });
   const caller = createClient(supabaseUrl, anonKey, { global: { headers: { Authorization: token } }, auth: { persistSession: false, autoRefreshToken: false } });
   const { data: userData } = await caller.auth.getUser();
   if (!userData.user) return reply(request, 401, { error: "Session invalide." });
-  if (!allowRequest(userData.user.id)) return reply(request, 429, { error: "Trop de recherches. Réessayez dans une minute." });
   const admin = createClient(supabaseUrl, serviceRoleKey, { auth: { persistSession: false, autoRefreshToken: false } });
   // La lecture sous l’identité de l’appelant respecte aussi la révocation via RLS.
   const { data: profile } = await caller.from("bibli_profiles").select("id, role, permissions").eq("id", userData.user.id).maybeSingle();
-  if (!profile || (profile.role !== "super_admin" && profile.permissions?.livres_ajouter !== true)) return reply(request, 403, { error: "Accès réservé au personnel autorisé à ajouter des livres." });
-  const length = Number(request.headers.get("content-length") || 0);
-  if (length > 3_000_000) return reply(request, 413, { error: "Images trop volumineuses." });
-  const rawBody = await request.text();
-  if (rawBody.length > 3_000_000) return reply(request, 413, { error: "Images trop volumineuses." });
-  const body = (() => { try { return JSON.parse(rawBody); } catch { return null; } })() as { query?: unknown; isbn?: unknown; mode?: unknown; images?: unknown } | null;
+  if (!profile || (profile.role !== "super_admin" && (profile.role !== "librarian" || profile.permissions?.livres_voir !== true || profile.permissions?.livres_ajouter !== true))) return reply(request, 403, { error: "Accès réservé au personnel autorisé à ajouter des livres." });
+  const actor = userData.user.id;
+  const limited = () => reply(request, 429, { error: "Limite atteinte. Réessayez plus tard ou enregistrez le livre à identifier." });
+  if (!(await takeQuota(admin, actor, "lookup"))) return limited();
+  const body = await readObject(request, 3_000_000);
+  if (body instanceof Response) return body;
   if (body?.mode === "photo") {
     const images = body.images;
     if (!Array.isArray(images) || images.length !== 2 || images.some((img) => typeof img !== "string" || img.length > 1_500_000 || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(img))) return reply(request, 400, { error: "Deux images JPEG, PNG ou WebP valides sont nécessaires." });
-    const suggestion = await aiReadPhotos(images, userData.user.id);
+    if (!images.every(validPhoto)) return reply(request, 400, { error: "Format d’image incorrect." });
+    if (openaiApiKey && !(await takeQuota(admin, actor, "ai"))) return limited();
+    const suggestion = await aiReadPhotos(images);
     return suggestion ? reply(request, 200, { suggestion }) : reply(request, 503, { error: "Lecture IA indisponible ou limite atteinte. Vous pouvez tout de même conserver les photos." });
   }
   const rawQuery = typeof body?.query === "string" ? body.query : typeof body?.isbn === "string" ? body.isbn : "";
   const query = rawQuery.trim().slice(0, 160);
   if (!query) return reply(request, 400, { error: "Entrez un ISBN ou un titre." });
-  const looksLikeBarcode = /^[\d\s-]{9,17}$/.test(query) || /^\d{9}[\dXx]$/.test(query.replace(/[-\s]/g, ""));
+  const looksLikeBarcode = /^(?:\d{9,17}|\d{9}[Xx])$/.test(query.replace(/[\p{Pd}\s]/gu, ""));
   const isbn = looksLikeBarcode ? isbn13(query) : null;
   if (looksLikeBarcode && !isbn) return reply(request, 400, { error: "ISBN invalide. Vérifiez le code-barres du livre." });
   if (body?.mode === "web") {
     if (!isbn) return reply(request, 400, { error: "Un ISBN valide est nécessaire pour la recherche IA." });
-    const researched = await aiWebBook(isbn, userData.user.id);
+    if (openaiApiKey && !(await takeQuota(admin, actor, "ai"))) return limited();
+    const researched = await aiWebBook(isbn);
     return researched ? reply(request, 200, { book: researched.book, source: "openai_web", sources: researched.sources }) : reply(request, 404, { error: "Aucune proposition IA fiable trouvée. Utilisez « À identifier »." });
   }
   if (!isbn) {
@@ -345,20 +358,14 @@ Deno.serve(async (request) => {
     if (!results.length && [googleResult, openLibraryResult].some((result) => result.status === "rejected")) return reply(request, 503, { error: "Un ou plusieurs catalogues sont momentanément indisponibles. Réessayez dans quelques instants." });
     return results.length ? reply(request, 200, { results, source: "catalogues", sources: ["Google Books", "Open Library"] }) : reply(request, 404, { error: "Aucun livre trouvé. Essayez l'ISBN ou envoyez deux photos." });
   }
-  let isbn10 = "";
-  if (isbn.startsWith("978")) {
-    const base = isbn.slice(3, 12);
-    const sum = [...base].reduce((total, digit, index) => total + Number(digit) * (10 - index), 0);
-    const digit = (11 - sum % 11) % 11;
-    isbn10 = base + (digit === 10 ? "X" : String(digit));
-  }
+  const isbn10 = shortIsbn(isbn);
   const candidates = isbn10 ? [isbn, isbn10] : [isbn];
   const { data: matches, error: catalogueError } = await caller.from("bibli_livres").select("id, isbn, titre, auteur, editeur, couverture_url, annee, resume, langue, categorie, emplacement, nb_exemplaires").in("isbn", candidates).limit(1);
   if (catalogueError) return reply(request, 503, { error: "Impossible de vérifier les exemplaires du catalogue. Réessayez avant de créer une fiche." });
   const localBook = matches?.[0];
   if (localBook) return reply(request, 200, { book: localBook, source: "catalogue" });
   const { data: cached } = await admin.from("bibli_book_lookup_cache").select("metadata, sources, found, failure_reason").eq("isbn", isbn).gt("expires_at", new Date().toISOString()).maybeSingle();
-  if (cached?.found && cached.metadata?.titre && isbn13(cached.metadata.isbn) === isbn) {
+  if (cached?.found && cached.metadata?.lookup_version === 2 && cached.metadata?.titre && isbn13(cached.metadata.isbn) === isbn) {
     const { titre, auteur, editeur, annee, resume, langue, categorie, couverture_url } = cached.metadata;
     return reply(request, 200, { book: { isbn, titre, auteur, editeur, annee, resume, langue, categorie, couverture_url }, source: "cache", sources: cached.sources });
   }
@@ -369,16 +376,22 @@ Deno.serve(async (request) => {
   const openLibrary = openLibraryResult.status === "fulfilled" ? openLibraryResult.value : null;
   const bnf = bnfResult.status === "fulfilled" ? bnfResult.value : null;
   const crossref = crossrefResult.status === "fulfilled" ? crossrefResult.value : null;
+  // Un même numéro a parfois été attribué à deux livres. Ne jamais associer
+  // le titre de la première notice à l’auteur ou au recto d’une autre.
+  if (google === ambiguous || bnf === ambiguous || openLibrary === ambiguous || crossref === ambiguous || editionsDisagree([google, openLibrary, bnf, crossref])) {
+    return reply(request, 409, { error: "Les catalogues ne concordent pas pour cet ISBN. Vérifiez le recto et le verso avant l’ajout." });
+  }
   const book = merge(isbn, google, openLibrary, bnf, crossref);
   const sources = [google && "Google Books", openLibrary && "Open Library", bnf && "BnF", crossref && "Crossref"].filter(Boolean);
   const unavailable = [googleResult, openLibraryResult, bnfResult, crossrefResult].some((result) => result.status === "rejected");
   const now = new Date().toISOString();
   if (!book) {
-    const researched = await aiWebBook(isbn, userData.user.id);
+    if (openaiApiKey && !(await takeQuota(admin, actor, "ai"))) return limited();
+    const researched = await aiWebBook(isbn);
     if (researched) return reply(request, 200, { book: researched.book, source: "openai_web", sources: researched.sources });
     if (unavailable) return reply(request, 503, { error: "Un ou plusieurs catalogues sont momentanément indisponibles. Réessayez dans quelques instants." });
     return reply(request, 404, { error: "Aucun livre trouvé. Envoyez deux photos pour qu'il soit identifié plus tard." });
   }
-  await admin.from("bibli_book_lookup_cache").upsert({ isbn, metadata: book, sources, found: true, failure_reason: null, last_checked_at: now, expires_at: new Date(Date.now() + 1000 * 60 * 60 * (unavailable ? 1 : 24 * 30)).toISOString(), updated_at: now });
+  await admin.from("bibli_book_lookup_cache").upsert({ isbn, metadata: { ...book, lookup_version: 2 }, sources, found: true, failure_reason: null, last_checked_at: now, expires_at: new Date(Date.now() + 1000 * 60 * 60 * (unavailable ? 1 : 24 * 30)).toISOString(), updated_at: now });
   return reply(request, 200, { book, source: "catalogues", sources });
 });

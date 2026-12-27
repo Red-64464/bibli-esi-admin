@@ -1,45 +1,56 @@
 #!/usr/bin/env bash
+# Contrôles en lecture seule. Aucune clé, session d’utilisateur ou tentative d’envoi.
 set -euo pipefail
+test "$(hostname)" = vmi3329418
+test "$(id -un)" = codex-admin
+cd /home/codex-admin/bibli-esi-admin-runtime/deploy
+test "$(pwd -P)" = /home/codex-admin/bibli-esi-admin-runtime/deploy
 
-runtime_dir=/home/codex-admin/bibli-esi-admin-runtime
-anon_key=$(sed -n 's/^SUPABASE_ANON_KEY=//p' "$runtime_dir/deploy/.env")
-
-echo '--- database indexes ---'
-sudo docker exec -i supabase-db psql -At -U postgres -d postgres <<'SQL'
-select indexname
-from pg_indexes
-where schemaname = 'public'
-  and indexname like 'bibli_%'
-order by indexname;
+sudo -n docker exec -i supabase-db psql -X -v ON_ERROR_STOP=1 -Atq -U postgres -d postgres <<'SQL'
+begin read only;
+set local statement_timeout = '5s';
+do $checks$
+begin
+  if not exists (select from public.bibli_profiles p join auth.users u on u.id=p.id
+                 where p.role='super_admin' and u.deleted_at is null and (u.banned_until is null or u.banned_until<now()))
+    then raise exception 'Aucun profil responsable actif.'; end if;
+  if exists (select from pg_class c join pg_namespace n on n.oid=c.relnamespace
+             where n.nspname='public' and c.relname like 'bibli\_%' and c.relkind='r'
+             and (not c.relrowsecurity or has_table_privilege('anon', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE')
+                  or has_any_column_privilege('anon', c.oid, 'INSERT,UPDATE')))
+    then raise exception 'Vérifier la protection des tables de la bibliothèque.'; end if;
+  if exists (select from pg_class c join pg_namespace n on n.oid=c.relnamespace
+             where n.nspname='public' and c.relname in ('bibli_profiles','bibli_etudiants','bibli_prets',
+               'bibli_activity_logs','bibli_pending_books','bibli_reservations','bibli_notification_logs')
+             and has_any_column_privilege('anon', c.oid, 'SELECT'))
+    then raise exception 'Vérifier les droits de lecture anonyme.'; end if;
+end;
+$checks$;
+set local role anon;
+select 'Titres publics ' || count(*) || ', exemplaires ' || coalesce(sum(exemplaires_total),0) from public.bibli_public_livres;
+select 'Révision publique disponible' where public.bibli_public_version() is not null;
+rollback;
 SQL
 
-echo '--- anonymous write grants ---'
-sudo docker exec -i supabase-db psql -At -U postgres -d postgres <<'SQL'
-select table_name || ':' || privilege_type
-from information_schema.role_table_grants
-where grantee = 'anon'
-  and table_schema = 'public'
-  and table_name like 'bibli_%'
-  and privilege_type in ('INSERT', 'UPDATE', 'DELETE')
-order by table_name, privilege_type;
-SQL
+request() {
+  curl -q --silent --show-error --proto '=https' --connect-timeout 4 --max-time 18 "$@"
+}
+for app in admin public; do
+  base="https://bibliesi-$app.75.119.140.201.nip.io"
+  test "$(request -o /dev/null -w '%{http_code}' "$base/")" = 200
+  test "$(request -o /dev/null -w '%{http_code}' "$base/direct-access.json")" = 404
+  printf '%s disponible et accès direct absent\n' "$app"
+done
 
-echo '--- expected admin account ---'
-sudo docker exec -i supabase-db psql -At -U postgres -d postgres <<'SQL'
-select count(*) from auth.users where email = 'admin@bibliesi.local';
-SQL
-
-endpoint=https://supabase.75.119.140.201.nip.io/functions/v1/send-email
-no_auth=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$endpoint" \
-  -H "apikey: $anon_key" -H 'content-type: application/json' --data '{}')
-printf 'send_email_no_auth=%s\n' "$no_auth"
-case "$no_auth" in 401|403) ;; *) exit 1 ;; esac
-
-# An operator can supply a short-lived access token to check input validation.
-if [[ -n "${BIBLIESI_TEST_ACCESS_TOKEN:-}" ]]; then
-  authenticated=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$endpoint" \
-    -H "apikey: $anon_key" -H "authorization: Bearer $BIBLIESI_TEST_ACCESS_TOKEN" \
-    -H 'content-type: application/json' --data '{}')
-  printf 'send_email_authenticated_invalid_payload=%s\n' "$authenticated"
-  case "$authenticated" in 400|422) ;; *) exit 1 ;; esac
-fi
+request --fail --max-filesize 12582912 'https://bibliesi-public.75.119.140.201.nip.io/api/v1/catalogue' |
+  python3 -c '
+import json, sys, uuid
+data=json.load(sys.stdin)
+uuid.UUID(data["version"])
+expected=set("id titre sous_titre auteur isbn editeur annee langue categorie tags resume description emplacement exemplaires_total exemplaires_disponibles statut disponible couverture_url date_ajout".split())
+books=data["books"]
+if set(data)!={"books","settings","version"} or not isinstance(books,list) or len(books)>10000: sys.exit("Instantané inattendu")
+if any(set(row)!=expected for row in books) or len(set(row["id"] for row in books))!=len(books): sys.exit("Colonnes ou identifiants inattendus")
+if any(set(row)!={"key","value"} or row["key"] not in ("library_hours","library_is_closed","library_closed_message") for row in data["settings"]): sys.exit("Réglages inattendus")
+print("Instantané public vérifié,",len(books),"titres")
+'

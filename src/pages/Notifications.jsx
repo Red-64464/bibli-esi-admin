@@ -1,14 +1,19 @@
 import { useAuth } from "../contexts/useAuth";
-import { libraryDay, shiftDay } from "../lib/circulation";
+import { usePermissions } from "../contexts/usePermissions";
+import { pageReader } from "../lib/adminMetrics";
+import { useLibraryDay } from "../lib/adminMetricsClock";
+import { reminderKeys, reminderLists, verifyReminder } from "../lib/adminMetricsReminders";
+import { shiftDay } from "../lib/circulation";
 import { readAllRows } from "../lib/readAllRows";
 import { useDebounce, formatDate } from "../lib/utils";
 import PropTypes from "prop-types";
 import { AnimatePresence } from "motion/react";
 import MotionOverlay from "../components/MotionOverlay";
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { supabase } from "../lib/supabase";
+import { draftIdentity, pinnedClient } from "../lib/draftSession";
 import { useRealtimeTables } from "../lib/realtime";
-import { getSettings, saveSettings } from "../lib/settings";
+import { SETTING_DEFAULTS, saveSettings } from "../lib/settings";
 import { sendEmail, buildReminderEmail } from "../lib/email";
 import {
   Bell,
@@ -60,7 +65,17 @@ function Toggle({ checked, onChange, label, description }) {
 
 export default function Notifications() {
   const { session } = useAuth();
+  const { can } = usePermissions();
+  if (!can("notifications") || !can("etudiants_voir") || !can("livres_voir")) {
+    return <p role="status">Tu n’as pas accès aux notifications.</p>;
+  }
   const canEdit = session?.role === "super_admin";
+  const seeLoans = can("prets_voir");
+  return <ReminderPage key={`${session?.id}/${canEdit}/${seeLoans}`} canEdit={canEdit} seeLoans={seeLoans} />;
+}
+
+function ReminderPage({ canEdit, seeLoans }) {
+  const today = useLibraryDay();
   const [storedSettings, setStoredSettings] = useState(null);
   const [draft, setDraft] = useState({});
   const settings = { ...storedSettings, ...draft };
@@ -68,6 +83,7 @@ export default function Notifications() {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
 
   // Rappels du jour (date_rappel = today)
   const [todayReminders, setTodayReminders] = useState([]);
@@ -80,6 +96,7 @@ export default function Notifications() {
   // Composer un rappel manuel
   const [showComposer, setShowComposer] = useState(false);
   const [composerSearch, setComposerSearch] = useState("");
+  const [searchState, setSearchState] = useState("");
   const [composerStudents, setComposerStudents] = useState([]);
   const [composerStudent, setComposerStudent] = useState(null); // {id, nom, prenom, email}
   const [composerSubject, setComposerSubject] = useState("");
@@ -91,29 +108,42 @@ export default function Notifications() {
 
   const revision = useRef(0);
   const closeTimer = useRef();
-  const loadAll = useCallback(async () => {
+  const savedTimer = useRef();
+  const sending = useRef(false);
+  const writing = useRef(false);
+  const active = useRef(false);
+  const readReminders = useMemo(() => pageReader({
+    bibli_settings: async () => {
+      if (!seeLoans && !canEdit) return {};
+      const { data, error } = await supabase.from("bibli_settings").select("key,value").in("key", reminderKeys);
+      if (error) throw error;
+      return { ...SETTING_DEFAULTS, ...Object.fromEntries(data.map(row => [row.key, row.value])) };
+    },
+    bibli_prets: () => seeLoans ? readAllRows(() => supabase.from("bibli_prets")
+      .select("id,etudiant_id,date_retour_prevue,date_rappel,livres:bibli_livres(titre),etudiants:bibli_etudiants(nom,prenom,email)", {count:"exact"})
+      .eq("rendu", false).in("statut", ["en_cours", "en_retard"]).lte("date_pret", today)
+      .not("date_retour_prevue", "is", null)
+      .or(`date_retour_prevue.lte.${shiftDay(today, 30)},date_rappel.eq.${today}`)) : [],
+  }), [today, canEdit, seeLoans]);
+
+  const loadAll = useCallback(async changed => {
     const current = ++revision.current;
     try {
-      setError("");
-      setPreviewLoading(true);
-      setTodayLoading(true);
-      const today = libraryDay();
-      const [s, loans] = await Promise.all([
-        getSettings(),
-        readAllRows(() => supabase.from("bibli_prets")
-          .select("id,etudiant_id,date_retour_prevue,date_rappel,livres:bibli_livres(titre),etudiants:bibli_etudiants(nom,prenom,email)", {count:"exact"})
-          .eq("rendu", false)
-          .or("date_retour_prevue.lte." + shiftDay(today, 30) + ",date_rappel.eq." + today)),
-      ]);
+      if (!changed) {
+        setPreviewLoading(true);
+        setTodayLoading(true);
+      }
+      const refresh = changed?.has("bibli_etudiants") || changed?.has("bibli_livres")
+        ? new Set([...changed, "bibli_prets"]) : changed;
+      const { bibli_settings: settings, bibli_prets: loans } = await readReminders(refresh);
       if (revision.current !== current) return;
-      loans.sort((a,b) => (a.date_retour_prevue || "").localeCompare(b.date_retour_prevue || ""));
-      const end = shiftDay(today, parseInt(s.reminder_days_before, 10) || 3);
-      setStoredSettings(s);
-      setTodayReminders(loans.filter(loan => loan.date_rappel === today));
-      setPreviewLoans(loans.filter(loan => loan.date_retour_prevue && loan.date_retour_prevue <= end)
-        .map(loan => ({ ...loan, _type: loan.date_retour_prevue < today ? "overdue" : "upcoming" })));
-    } catch (err) {
-      if (revision.current === current) setError("Impossible de charger les rappels. " + err.message);
+      const lists = reminderLists(loans, settings, today);
+      setStoredSettings(settings);
+      setTodayReminders(lists.current);
+      setPreviewLoans(lists.preview);
+      setLoadError("");
+    } catch {
+      if (revision.current === current) setLoadError("Impossible de charger les rappels.");
     } finally {
       if (revision.current === current) {
         setLoading(false);
@@ -121,56 +151,76 @@ export default function Notifications() {
         setPreviewLoading(false);
       }
     }
-  }, []);
+  }, [readReminders, today]);
 
-  useEffect(() => () => clearTimeout(closeTimer.current), []);
-  useEffect(() => { loadAll(); }, [loadAll]);
-  useRealtimeTables(["bibli_settings", "bibli_prets", "bibli_etudiants", "bibli_livres"], loadAll);
+  useEffect(() => {
+    active.current = true;
+    const invalidate = () => {
+      active.current = false;
+      clearTimeout(closeTimer.current);
+      clearTimeout(savedTimer.current);
+    };
+    return invalidate;
+  }, []);
+  useEffect(() => {
+    loadAll();
+    const invalidate = () => { revision.current++; };
+    return invalidate;
+  }, [loadAll]);
+  useRealtimeTables([
+    ...(seeLoans || canEdit ? ["bibli_settings"] : []),
+    ...(seeLoans ? ["bibli_prets", "bibli_etudiants", "bibli_livres"] : []),
+  ], loadAll);
 
   const handleSave = async () => {
+    if (!canEdit || !storedSettings || writing.current || loadError || !Object.keys(draft).length) return;
+    const reminderDays = Number(settings.reminder_days_before);
+    if (!Number.isInteger(reminderDays) || reminderDays < 1 || reminderDays > 30) {
+      setError("Le délai doit être un nombre entier entre 1 et 30 jours.");
+      return;
+    }
+    writing.current = true;
     try {
       setSaving(true);
       setError("");
-      const reminderDays = Number(settings.reminder_days_before);
-      if (!Number.isInteger(reminderDays) || reminderDays < 1 || reminderDays > 30) {
-        throw new Error("Le délai doit être un nombre entier entre 1 et 30 jours.");
-      }
       const changed = { ...draft };
       if ("reminder_days_before" in changed) changed.reminder_days_before = String(reminderDays);
       await saveSettings(changed);
+      if (!active.current) return;
       setStoredSettings(previous => ({ ...previous, ...changed }));
-      setDraft(current => Object.fromEntries(Object.entries(current).filter(([key, value]) => value !== draft[key])));
+      setDraft({});
       setSaved(true);
-      setTimeout(() => setSaved(false), 3000);
-      await loadAll();
-    } catch (err) {
-      setError("Erreur lors de la sauvegarde : " + err.message);
+      clearTimeout(savedTimer.current);
+      savedTimer.current = setTimeout(() => setSaved(false), 3000);
+      await loadAll(new Set(["bibli_settings"]));
+    } catch {
+      setError("Enregistrement non confirmé. Vérifie les paramètres avant de réessayer.");
     } finally {
+      writing.current = false;
       setSaving(false);
     }
-  };
-
-  const sendManualReminder = async (loan) => {
-    openComposer(loan);
   };
 
   const search = useDebounce(composerSearch.trim(), 250);
   useEffect(() => {
     setComposerStudents([]);
-    if (!showComposer || !search || search !== composerSearch.trim()) return;
-    let active = true;
+    setSearchState("");
+    if (!showComposer || composerStudent || !search || search !== composerSearch.trim()) return;
+    const request = new AbortController();
     const q = search.replace(/[^\p{L}\p{N} .@'-]/gu, "").trim();
     if (!q) return;
+    setSearchState("Recherche…");
     supabase.from("bibli_etudiants").select("id,nom,prenom,email")
-      .or(`nom.ilike.%${q}%,prenom.ilike.%${q}%,email.ilike.%${q}%`)
-      .order("nom").limit(8)
+      .or(`nom.ilike."%${q}%",prenom.ilike."%${q}%",email.ilike."%${q}%"`)
+      .order("nom").order("prenom").order("id").limit(8).abortSignal(request.signal)
       .then(({ data, error }) => {
-        if (!active) return;
+        if (request.signal.aborted) return;
+        setSearchState(!error && !data?.length ? "Aucun étudiant trouvé." : "");
         setComposerError(error ? "Impossible de rechercher les étudiants." : "");
         setComposerStudents(data || []);
       });
-    return () => { active = false; };
-  }, [composerSearch, search, showComposer]);
+    return () => request.abort();
+  }, [composerSearch, search, showComposer, composerStudent]);
 
   const openComposer = (prefillLoan = null) => {
     clearTimeout(closeTimer.current);
@@ -187,7 +237,7 @@ export default function Notifications() {
       });
       setComposerSubject(subject);
       setComposerBody(text);
-      setComposerMeta({ titre, dateRetour, isOverdue });
+      setComposerMeta({ loanId: prefillLoan.id, titre, dateRetour, isOverdue });
     } else {
       setComposerStudent(null);
       setComposerSubject("");
@@ -201,12 +251,20 @@ export default function Notifications() {
   };
 
   const handleComposerSend = async () => {
-    if (composerSending || composerSent || !composerStudent?.email || !composerSubject.trim() || !composerBody.trim()) return;
+    if (sending.current || composerSent || !composerStudent?.email || !composerSubject.trim() || !composerBody.trim()) return;
+    if (composerSubject.length > 160 || /[\r\n]/.test(composerSubject) || composerBody.length > 5000) {
+      setComposerError("Limite l’objet à 160 caractères sur une ligne et le message à 5 000 caractères.");
+      return;
+    }
+    sending.current = true;
     setComposerSending(true);
     setComposerError("");
     try {
+      const identity = draftIdentity();
+      await verifyReminder(await pinnedClient(identity), composerStudent, composerMeta);
+      if (!active.current) return;
       await sendEmail({
-        to: composerStudent.email,
+        identity, to: composerStudent.email,
         toName: `${composerStudent.prenom} ${composerStudent.nom}`,
         subject: composerSubject,
         text: composerBody,
@@ -214,6 +272,7 @@ export default function Notifications() {
         dateRetour: composerMeta.dateRetour,
         templateType: "reminder",
       });
+      if (!active.current) return;
       setComposerSent(true);
       closeTimer.current = setTimeout(() => {
         setShowComposer(false);
@@ -223,12 +282,17 @@ export default function Notifications() {
     } catch (err) {
       setComposerError(err.message || "Erreur inconnue.");
     } finally {
+      sending.current = false;
       setComposerSending(false);
     }
   };
 
-  const set = (key, value) =>
-    setDraft((prev) => ({ ...prev, [key]: value }));
+  const set = (key, value) => {
+    if (!canEdit || writing.current) return;
+    setSaved(false);
+    setError("");
+    setDraft(previous => ({ ...previous, [key]: value }));
+  };
 
   if (loading) {
     return (
@@ -248,7 +312,7 @@ export default function Notifications() {
             Notifications
           </h1>
           <p className="text-biblio-muted mt-1 text-sm">
-            Configurez les rappels automatiques pour les prêts.
+            {canEdit ? "Configure les rappels automatiques pour les prêts." : "Envoie un rappel aux étudiants inscrits."}
           </p>
         </div>
         <button
@@ -260,13 +324,19 @@ export default function Notifications() {
         </button>
       </div>
 
+      {loadError && (
+        <p role="alert" className="text-sm text-biblio-danger">{loadError}{" "}
+          <button disabled={todayLoading} className="underline" onClick={() => loadAll()}>Réessayer</button>
+        </p>
+      )}
       {error && (
-        <div className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
+        <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg text-sm flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           {error}
         </div>
       )}
 
+      {seeLoans && !loadError && <>
       {/* Rappels du jour */}
       <div className="bg-biblio-card rounded-xl border border-white/10 p-5">
         <div className="flex items-center justify-between mb-4">
@@ -280,13 +350,16 @@ export default function Notifications() {
             )}
           </h2>
           <button
-            aria-label="Actualiser les rappels du jour" onClick={loadAll}
+            aria-label="Actualiser les rappels du jour" disabled={todayLoading} onClick={() => loadAll()}
             className="text-biblio-muted hover:text-biblio-text transition-colors"
           >
             <RefreshCw className="w-4 h-4" />
           </button>
         </div>
 
+        {settings.send_reminder_emails !== "true" && (
+          <p className="text-sm text-biblio-muted mb-3">Envoi automatique suspendu. Les rappels manuels restent disponibles.</p>
+        )}
         {todayLoading ? (
           <div className="flex justify-center py-6">
             <Loader2 className="w-5 h-5 animate-spin text-biblio-accent" />
@@ -300,10 +373,10 @@ export default function Notifications() {
             {todayReminders.map((loan) => (
               <div
                 key={loan.id}
-                className="flex items-center justify-between gap-3 p-3 rounded-lg bg-biblio-accent/10"
+                className="flex flex-col items-start sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-lg bg-biblio-accent/10 [overflow-wrap:anywhere]"
               >
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-biblio-text truncate">
+                <div className="min-w-0 max-w-full">
+                  <p className="text-sm font-medium text-biblio-text sm:truncate">
                     {(loan.livres ?? loan.bibli_livres)?.titre || "—"}
                   </p>
                   <p className="text-xs text-biblio-muted">
@@ -315,7 +388,7 @@ export default function Notifications() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => sendManualReminder(loan)}
+                  onClick={() => openComposer(loan)}
                   title="Envoyer un rappel manuel"
                   className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-biblio-accent/15 hover:bg-biblio-accent/25 text-biblio-text text-xs font-medium rounded-lg transition-colors"
                 >
@@ -330,9 +403,10 @@ export default function Notifications() {
 
 
 
-      {canEdit && <>
+      </>}
+      {canEdit && !loadError && storedSettings && <>
       {/* Bloc : Rappels */}
-      <div className="bg-biblio-card rounded-xl border border-white/10 p-5">
+      <fieldset disabled={saving} className="min-w-0 bg-biblio-card rounded-xl border border-white/10 p-5">
         <h2 className="text-base font-semibold flex items-center gap-2 mb-4">
           <Clock className="w-4 h-4 text-biblio-accent" />
           Paramètres de rappel
@@ -376,7 +450,7 @@ export default function Notifications() {
             </span>
           </div>
         </div>
-      </div>
+      </fieldset>
 
       {/* Bouton de sauvegarde */}
       <div className="flex items-center gap-3">
@@ -401,6 +475,7 @@ export default function Notifications() {
       </div>
       </>}
 
+      {seeLoans && !loadError && <>
       {/* Aperçu des prêts concernés */}
       <div className="bg-biblio-card rounded-xl border border-white/10 p-5">
         <div className="flex items-center justify-between mb-4">
@@ -409,7 +484,7 @@ export default function Notifications() {
             Prêts concernés ({previewLoans.length})
           </h2>
           <button
-            aria-label="Actualiser les prêts à rappeler" onClick={loadAll}
+            aria-label="Actualiser les prêts à rappeler" disabled={todayLoading} onClick={() => loadAll()}
             className="text-biblio-muted hover:text-biblio-text transition-colors"
           >
             <RefreshCw className="w-4 h-4" />
@@ -429,14 +504,14 @@ export default function Notifications() {
             {previewLoans.map((p) => (
               <div
                 key={p.id}
-                className={`flex items-center justify-between p-3 rounded-lg ${
+                className={`flex flex-col items-start sm:flex-row sm:items-center gap-3 justify-between p-3 rounded-lg [overflow-wrap:anywhere] ${
                   p._type === "overdue"
                     ? "bg-biblio-danger/10"
                     : "bg-biblio-warning/10"
                 }`}
               >
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-biblio-text truncate">
+                <div className="min-w-0 max-w-full">
+                  <p className="text-sm font-medium text-biblio-text sm:truncate">
                     {(p.livres ?? p.bibli_livres)?.titre || "—"}
                   </p>
                   <p className="text-xs text-biblio-muted">
@@ -446,10 +521,10 @@ export default function Notifications() {
                     {(p.etudiants ?? p.bibli_etudiants)?.email ? ` · ${(p.etudiants ?? p.bibli_etudiants).email}` : ""}
                   </p>
                 </div>
-                <div className="flex items-center gap-2 shrink-0 ml-3">
+                <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
                   <button
                     type="button"
-                    onClick={() => sendManualReminder(p)}
+                    onClick={() => openComposer(p)}
                     title="Envoyer un rappel manuel"
                     className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg transition-colors ${
                       p._type === "overdue"
@@ -480,10 +555,15 @@ export default function Notifications() {
 
 
 
+      </>}
       {/* Composer modal */}
       <AnimatePresence>{showComposer && (
         <MotionOverlay className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm px-4">
-          <div data-motion-panel className="bg-biblio-card rounded-2xl border border-white/10 w-full max-w-lg max-h-[90dvh] overflow-y-auto p-6 space-y-4 shadow-2xl">
+          <div role="dialog" aria-modal="true" aria-label="Composer un rappel" data-motion-panel
+            onKeyDown={event => {
+              if (event.key === "Escape" && !sending.current) setShowComposer(false);
+            }}
+            className="bg-biblio-card rounded-2xl border border-white/10 w-full max-w-lg max-h-[90dvh] overflow-y-auto p-6 space-y-4 shadow-2xl">
             {/* Header */}
             <div className="flex items-center justify-between">
               <h2 className="text-base font-semibold flex items-center gap-2">
@@ -506,7 +586,7 @@ export default function Notifications() {
               </label>
               {composerStudent ? (
                 <div className="flex items-center justify-between gap-2 bg-biblio-accent/10 border border-biblio-accent/20 rounded-lg px-3 py-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 items-center gap-2 [overflow-wrap:anywhere]">
                     <User className="w-4 h-4 text-biblio-accent shrink-0" />
                     <div>
                       <p className="text-sm font-medium text-biblio-text">
@@ -521,9 +601,10 @@ export default function Notifications() {
                       </p>
                     </div>
                   </div>
-                  <button aria-label="Changer le destinataire" disabled={composerSending}
+                  <button aria-label="Changer le destinataire" disabled={composerSending || composerSent}
                     onClick={() => {
                       setComposerStudent(null);
+                      setComposerError("");
                       setComposerMeta({ titre: "", dateRetour: "", isOverdue: false });
                       setComposerBody("");
                       setComposerSubject("");
@@ -539,12 +620,15 @@ export default function Notifications() {
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-biblio-muted" />
                   <input
                     type="text"
+                    aria-label="Rechercher un étudiant"
+                    maxLength={100}
                     value={composerSearch}
                     onChange={(e) => setComposerSearch(e.target.value)}
                     placeholder="Rechercher un étudiant..."
                     className="bg-white/5 border border-white/10 rounded-lg pl-9 pr-4 py-2.5 text-biblio-text placeholder-biblio-muted focus:outline-none focus:ring-2 focus:ring-biblio-accent w-full text-sm"
                     autoFocus
                   />
+                  {searchState && <p role="status" className="mt-1 text-xs text-biblio-muted">{searchState}</p>}
                   {composerStudents.length > 0 && (
                     <div className="absolute top-full mt-1 left-0 right-0 bg-biblio-card border border-white/10 rounded-lg shadow-xl z-10 max-h-48 overflow-y-auto">
                       {composerStudents.map((s) => (
@@ -593,6 +677,7 @@ export default function Notifications() {
               </label>
               <input
                 type="text"
+                disabled={composerSending || composerSent} maxLength={160}
                 aria-label="Objet du rappel" value={composerSubject}
                 onChange={(e) => setComposerSubject(e.target.value)}
                 placeholder="Rappel de retour..."
@@ -606,6 +691,7 @@ export default function Notifications() {
                 Message
               </label>
               <textarea
+                disabled={composerSending || composerSent} maxLength={5000}
                 aria-label="Message du rappel" value={composerBody}
                 onChange={(e) => setComposerBody(e.target.value)}
                 rows={7}
@@ -623,7 +709,7 @@ export default function Notifications() {
             )}
 
             {composerError && (
-              <p className="text-xs text-biblio-danger flex items-center gap-2 bg-biblio-danger/10 rounded-lg px-3 py-2">
+              <p role="alert" className="text-xs text-biblio-danger flex items-center gap-2 bg-biblio-danger/10 rounded-lg px-3 py-2">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 {composerError}
               </p>
@@ -670,6 +756,7 @@ export default function Notifications() {
 }
 
 if (import.meta.env.DEV) {
+  ReminderPage.propTypes = { canEdit: PropTypes.bool.isRequired, seeLoans: PropTypes.bool.isRequired };
   Toggle.propTypes = {
     checked: PropTypes.bool.isRequired,
     onChange: PropTypes.func.isRequired,

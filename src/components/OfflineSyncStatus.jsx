@@ -25,6 +25,7 @@ export default function OfflineSyncStatus() {
       const result = await processOfflineQueue();
       await refreshCount();
       if (result.synced > 0) toast.success(`${result.synced} sauvegarde(s) locale(s) synchronisée(s).`);
+      if (result.warning) toast.warning(result.warning);
       if (result.failed > 0) toast.warning(`${result.failed} sauvegarde(s) restent en attente.`);
     } catch {
       setCount(null);

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { libraryDay } from "./circulation.js";
 import { shelfCode } from "./shelfLocation.js";
 
 const optionalTrimmed = z.preprocess(
@@ -40,6 +41,20 @@ const shelfSchema = z.string({ error: "Indiquez une étagère de A1 à E5." })
   .transform(shelfCode)
   .refine(Boolean, "Indiquez une étagère de A1 à E5.");
 
+// Concorde avec les chemins publiés par le catalogue. Les autres sources
+// passent par le chargement d’un fichier, sans exposer de lien privé.
+export function isPublicCover(value) {
+  if (!value) return true;
+  if (value.length > 2048 || /[\s\\#]/.test(value)) return false;
+  return [
+    /^https:\/\/supabase\.75\.119\.140\.201\.nip\.io\/storage\/v1\/object\/public\/bibli-covers\/(?:[a-zA-Z0-9_-]{1,45}\/)?[a-zA-Z0-9_-]{1,120}\.(?:jpg|jpeg|png|webp)$/,
+    /^https:\/\/covers\.openlibrary\.org\/b\/(?:id\/\d{1,12}|isbn\/(?:\d{9}[\dXx]|\d{13}))-[LMS]\.jpg(?:\?default=false)?$/,
+    /^https:\/\/books\.(?:google|googleusercontent)\.com\/books\/content\?(?:[^&]+&)*id=[a-zA-Z0-9_-]{1,32}(?:&[^&]+)*$/,
+    /^https:\/\/catalogue\.bnf\.fr\/couverture\?(?:[^&]+&)*idArk=ark:\/12148\/cb[a-zA-Z0-9]{1,20}(?:&[^&]+)*$/,
+    /^https:\/\/imgv2-1-f\.scribdassets\.com\/img\/document\/\d{1,15}\/original\/[0-9a-f]{10}\/1(?:\?v=1)?$/,
+  ].some(rule => rule.test(value));
+}
+
 export const bookSchema = z.object({
   titre: z.string().trim().min(1, "Le titre est obligatoire.").max(220, "Titre trop long."),
   sous_titre: optionalTrimmed,
@@ -58,8 +73,8 @@ export const bookSchema = z.object({
   nb_exemplaires: z.coerce.number().int().min(1, "Minimum 1 exemplaire.").max(500, "Nombre trop élevé."),
   statut: z.enum(["disponible", "emprunte", "reserve", "perdu", "en_reparation"]).default("disponible"),
   couverture_url: optionalTrimmed.refine(
-    (value) => !value || /^https?:\/\//i.test(value),
-    "L'URL de couverture doit commencer par http:// ou https://.",
+    isPublicCover,
+    "Lien de couverture non pris en charge. Envoyez une image ou utilisez une couverture HTTPS de Google Livres, Open Library ou la BnF.",
   ),
   resume: optionalTrimmed,
   description: optionalTrimmed,
@@ -91,13 +106,18 @@ export const studentSchema = z.object({
 export const loanSchema = z.object({
   livre_id: z.string().min(1, "Choisissez un livre."),
   etudiant_id: z.string().min(1, "Choisissez un étudiant."),
-  date_pret: z.string().min(1, "La date de prêt est obligatoire."),
+  date_pret: z.string().date("Date de prêt invalide.").refine(day => day <= libraryDay(), {
+    message: "Le prêt ne peut pas commencer dans le futur. Créez une réservation.",
+  }),
   date_retour_prevue: optionalTrimmed,
   date_rappel: optionalTrimmed,
   notes: optionalTrimmed,
 }).refine(
   (loan) => !loan.date_retour_prevue || loan.date_retour_prevue >= loan.date_pret,
   { path: ["date_retour_prevue"], message: "La date de retour doit être après la date de prêt." },
+).refine(
+  (loan) => !loan.date_rappel || loan.date_rappel >= loan.date_pret,
+  { path: ["date_rappel"], message: "La date de rappel ne peut pas précéder le prêt." },
 ).refine(
   (loan) => !loan.date_rappel || !loan.date_retour_prevue || loan.date_rappel <= loan.date_retour_prevue,
   { path: ["date_rappel"], message: "La date de rappel ne peut pas être après le retour." },

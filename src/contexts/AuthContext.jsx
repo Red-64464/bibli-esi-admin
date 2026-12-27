@@ -1,7 +1,9 @@
 import PropTypes from "prop-types";
 import { useEffect, useRef, useState } from "react";
 import { AuthContext } from "./useAuth";
-import { supabase } from "../lib/supabase";
+import { supabase, forgetLocalSession } from "../lib/supabase";
+import { clearDraftSession, startDraftSession } from "../lib/draftSession";
+import { prepareOfflineQueue } from "../lib/offlineQueue";
 import { useRealtimeTables } from "../lib/realtime";
 
 export function AuthProvider({ children }) {
@@ -9,6 +11,8 @@ export function AuthProvider({ children }) {
   const [profileError, setProfileError] = useState("");
   const [logoutState, setLogoutState] = useState("idle");
   const refreshProfile = useRef(null);
+  const invalidate = useRef(null);
+  const leaving = useRef(false);
   useRealtimeTables(session ? ["bibli_profiles"] : [], () => refreshProfile.current?.());
 
   useEffect(() => {
@@ -18,6 +22,7 @@ export function AuthProvider({ children }) {
     let verifiedId;
     const load = (user) => {
       const current = ++revision;
+      const generation = startDraftSession(user);
       clearTimeout(timer);
       if (!user) {
         verifiedId = undefined;
@@ -40,31 +45,58 @@ export function AuthProvider({ children }) {
           if (error) throw error;
           if (!data || data.id !== user.id || !["librarian", "super_admin"].includes(data.role)) {
             verifiedId = undefined;
+            clearDraftSession();
             setProfileError("Ce compte ne dispose pas d’un accès administrateur.");
             setSession(null);
             await supabase.auth.signOut({ scope: "local" });
             return;
           }
+          if (verifiedId !== user.id) {
+            prepareOfflineQueue({ ownerId: user.id, generation }).catch(() => {
+              // L’interface indiquera l'indisponibilité si une sauvegarde est demandée.
+            });
+          }
           verifiedId = user.id;
           setProfileError("");
-          setSession({ ...data, username: data.username || user.email, permissions: data.permissions || {} });
+          const verified = { ...data, generation, username: data.username || user.email, permissions: data.permissions || {} };
+          setSession(previous => JSON.stringify(previous) === JSON.stringify(verified) ? previous : verified);
         } catch {
           if (current !== revision) return;
           if (verifiedId === user.id && !navigator.onLine) return;
           verifiedId = undefined;
+          clearDraftSession();
           setProfileError("Impossible de charger votre profil. Réessayez la connexion.");
           setSession(null);
         }
       }, 0);
     };
+    invalidate.current = () => {
+      revision++;
+      clearTimeout(timer);
+      verifiedId = undefined;
+      activeUser = undefined;
+      clearDraftSession();
+      setSession(null);
+    };
+    const forget = event => {
+      if (event.key !== "bibliesi-signed-out") return;
+      activeUser = undefined;
+      load(null);
+      window.location.replace("/");
+    };
+    window.addEventListener("storage", forget);
     refreshProfile.current = () => load(activeUser);
     const { data: subscription } = supabase.auth.onAuthStateChange((_event, authSession) => {
+      if (leaving.current && authSession) return;
       activeUser = authSession?.user;
       load(activeUser);
     });
     return () => {
       revision++;
+      window.removeEventListener("storage", forget);
+      clearDraftSession();
       refreshProfile.current = null;
+      invalidate.current = null;
       clearTimeout(timer);
       subscription.subscription.unsubscribe();
     };
@@ -88,16 +120,24 @@ export function AuthProvider({ children }) {
   };
 
   const signOut = async () => {
-    if (logoutState === "pending") return;
+    if (leaving.current || logoutState === "pending") return;
+    leaving.current = true;
     setLogoutState("pending");
+    invalidate.current?.();
     try {
+      if (!navigator.onLine) throw new Error("Hors ligne");
       const { error } = await supabase.auth.signOut({ scope: "local" });
       if (error) throw error;
-      setSession(null);
       setLogoutState("idle");
     } catch {
-      setLogoutState("error");
-    }
+      try {
+        forgetLocalSession();
+        window.location.replace("/");
+      } catch {
+        setProfileError("Déconnexion locale incomplète. Fermez les onglets et effacez les données du site.");
+        setLogoutState("error");
+      }
+    } finally { leaving.current = false; }
   };
 
   return <AuthContext.Provider value={{ session, profileError, signIn, signOut, logoutState }}>{children}</AuthContext.Provider>;

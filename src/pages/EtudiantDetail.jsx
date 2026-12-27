@@ -1,12 +1,15 @@
 import PropTypes from "prop-types";
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { readAllRows } from "../lib/readAllRows";
 import { usePermissions } from "../contexts/usePermissions";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
 import { getPretStatut, formatDate } from "../lib/utils";
-import { getAmendesEtudiant, payerAmende, annulerAmende } from "../lib/amendes";
+import { pageReader, studentCustomFields } from "../lib/adminMetrics";
+import { useLibraryDay } from "../lib/adminMetricsClock";
+import { shiftDay } from "../lib/circulation";
+import { payerAmende, annulerAmende } from "../lib/amendes";
 import {
   ArrowLeft,
   User,
@@ -47,6 +50,14 @@ function StatusBadge({ statut }) {
 
 export default function EtudiantDetail() {
   const { id } = useParams();
+  const { can } = usePermissions();
+  if (!can("etudiants_voir")) return <p role="status">Tu n’as pas accès aux fiches des étudiants.</p>;
+  const seeLoans = can("prets_voir") && can("livres_voir");
+  return <StudentProfile key={`${id}/${seeLoans}`} id={id} seeLoans={seeLoans} />;
+}
+
+function StudentProfile({ id, seeLoans }) {
+  const today = useLibraryDay();
   const navigate = useNavigate();
   const { can } = usePermissions();
   const [etudiant, setEtudiant] = useState(null);
@@ -57,66 +68,88 @@ export default function EtudiantDetail() {
 
   const [fineError, setFineError] = useState("");
   const [savingFine, setSavingFine] = useState(false);
-  const lastRequest = useRef(null);
-  const fetchData = useCallback(async () => {
-    const request = Symbol();
-    lastRequest.current = request;
+  const lastRequest = useRef(0);
+  const saving = useRef(false);
+  const active = useRef(false);
+  const readProfile = useMemo(() => pageReader({
+    bibli_etudiants: async () => {
+      const { data, error } = await supabase.from("bibli_etudiants")
+        .select("id,nom,prenom,email,numero_etudiant,telephone,photo_url,notes_admin,champs_custom,date_inscription,created_at")
+        .eq("id", id).single();
+      if (error || !data) throw error ?? new Error("Étudiant introuvable.");
+      return data;
+    },
+    bibli_prets: () => seeLoans ? readAllRows(() => supabase.from("bibli_prets")
+      .select("id,date_pret,date_retour_prevue,date_retour,rendu,statut,livres:bibli_livres(titre)", { count: "exact" })
+      .eq("etudiant_id", id)) : [],
+    bibli_amendes: () => {
+      const fields = "id,montant,jours_retard,taux_journalier,statut,date_creation";
+      return readAllRows(() => supabase.from("bibli_amendes")
+        .select(seeLoans ? fields + ",pret_id" : fields, { count: "exact" })
+        .eq("etudiant_id", id)).catch(() => null);
+    },
+  }), [id, seeLoans]);
+
+  const fetchData = useCallback(async changed => {
+    const request = ++lastRequest.current;
     try {
-      setLoading(true);
-      setError("");
-      const [etudRes, loans, fines] = await Promise.all([
-        supabase.from("bibli_etudiants").select("*").eq("id", id).single(),
-        readAllRows(() => supabase.from("bibli_prets")
-          .select("*, livres:bibli_livres(titre, isbn, auteur)", { count: "exact" })
-          .eq("etudiant_id", id)),
-        getAmendesEtudiant(id).catch(() => null),
-      ]);
+      const refresh = changed?.has("bibli_livres") ? new Set([...changed, "bibli_prets"]) : changed;
+      const { bibli_etudiants: student, bibli_prets: loans, bibli_amendes: fines } = await readProfile(refresh);
       if (request !== lastRequest.current) return;
-      if (etudRes.error) throw etudRes.error;
-      setEtudiant(etudRes.data);
-      setPrets(loans.sort((a, b) => b.date_pret.localeCompare(a.date_pret)));
-      setAmendes(fines || []);
-      setFineError(fines ? "" : "Chargement des amendes impossible. Actualisez la fiche.");
-    } catch (err) {
-      if (request === lastRequest.current) setError("Impossible de charger le profil : " + err.message);
+      setEtudiant(student);
+      setPrets([...loans].sort((a, b) => b.date_pret.localeCompare(a.date_pret)));
+      setAmendes([...(fines || [])].sort((a, b) => b.date_creation.localeCompare(a.date_creation)));
+      setFineError(fines ? "" : "Chargement des amendes impossible.");
+      setError("");
+    } catch {
+      if (request === lastRequest.current) setError("Profil introuvable ou inaccessible.");
     } finally {
       if (request === lastRequest.current) setLoading(false);
     }
-  }, [id]);
+  }, [readProfile]);
 
   useEffect(() => {
+    active.current = true;
     fetchData();
-    return () => { lastRequest.current = null; };
+    const invalidate = () => {
+      active.current = false;
+      lastRequest.current++;
+    };
+    return invalidate;
   }, [fetchData]);
-  useRealtimeTables(["bibli_etudiants", "bibli_prets", "bibli_amendes", "bibli_livres"], fetchData);
+  useRealtimeTables(["bibli_etudiants", "bibli_amendes", ...(seeLoans ? ["bibli_prets", "bibli_livres"] : [])], fetchData);
 
   const handleFine = async (amendeId, action) => {
-    if (savingFine || !can("etudiants_modifier")) return;
+    if (saving.current || !can("etudiants_modifier") || !amendes.some(a => a.id === amendeId && a.statut === "impayee")) return;
+    saving.current = true;
     setSavingFine(true);
     setFineError("");
     try {
-      const updated = await action(amendeId);
-      setAmendes(prev => prev.map(a => a.id === amendeId ? { ...a, ...updated } : a));
-    } catch (err) {
-      setFineError("Modification de l’amende impossible. " + err.message);
+      await action(amendeId);
+      if (active.current) await fetchData(new Set(["bibli_amendes"]));
+    } catch {
+      if (!active.current) return;
+      await fetchData(new Set(["bibli_amendes"]));
+      setFineError("Modification non confirmée. Vérifie le statut de l’amende.");
     } finally {
+      saving.current = false;
       setSavingFine(false);
     }
   };
 
-  const pretsEnCours = prets.filter((p) => {
-    const s = getPretStatut(p);
-    return s === "en_cours" || s === "en_retard";
-  });
-  const historique = prets.filter((p) => getPretStatut(p) === "retourné");
-  const hasRetard = prets.some((p) => getPretStatut(p) === "en_retard");
-
-  // Normalise champs_custom : supporte array [{key, value}] ou object {key: value}
-  const normalizeCustomFields = (raw) => {
-    if (!raw) return [];
-    if (Array.isArray(raw)) return raw.map((item) => [item.key, item.value]);
-    return Object.entries(raw);
-  };
+  const { pretsEnCours, historique, hasRetard, titles } = useMemo(() => {
+    const pretsEnCours = [], historique = [];
+    const titles = new Map();
+    let hasRetard = false;
+    for (const loan of prets) {
+      const status = getPretStatut(loan, today);
+      if (status === "en_retard") hasRetard = true;
+      if (status === "en_cours" || status === "en_retard") pretsEnCours.push(loan);
+      if (status === "retourné") historique.push(loan);
+      titles.set(loan.id, loan.livres?.titre);
+    }
+    return { pretsEnCours, historique, hasRetard, titles };
+  }, [prets, today]);
 
   if (loading) {
     return (
@@ -128,16 +161,18 @@ export default function EtudiantDetail() {
 
   if (error) {
     return (
-      <div className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg flex items-center gap-2">
+      <div role="alert" className="bg-biblio-danger/10 text-biblio-danger p-4 rounded-lg flex flex-wrap items-center gap-2">
         <AlertCircle className="w-4 h-4 shrink-0" />
         {error}
+        <button className="underline" onClick={() => fetchData()}>Réessayer</button>
+        <button className="underline" onClick={() => navigate("/etudiants")}>Retour aux étudiants</button>
       </div>
     );
   }
 
   if (!etudiant) return null;
 
-  const customFields = normalizeCustomFields(etudiant.champs_custom);
+  const customFields = studentCustomFields(etudiant.champs_custom);
 
   return (
     <div className="space-y-6">
@@ -145,7 +180,7 @@ export default function EtudiantDetail() {
       <div className="flex items-center gap-4">
         <button
           aria-label="Retour"
-          onClick={() => navigate(-1)}
+          onClick={() => window.history.state?.idx > 0 ? navigate(-1) : navigate("/etudiants")}
           className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-biblio-muted hover:text-biblio-text transition-colors"
         >
           <ArrowLeft className="w-5 h-5" />
@@ -168,6 +203,7 @@ export default function EtudiantDetail() {
               {etudiant.photo_url ? (
                 <img
                   src={etudiant.photo_url}
+                  referrerPolicy="no-referrer"
                   alt={`${etudiant.prenom} ${etudiant.nom}`}
                   className="w-20 h-20 rounded-full object-cover border-2 border-biblio-accent"
                 />
@@ -210,7 +246,7 @@ export default function EtudiantDetail() {
                   <span className="font-mono">{etudiant.numero_etudiant}</span>
                 </div>
               )}
-              {etudiant.created_at && (
+              {(etudiant.date_inscription || etudiant.created_at) && (
                 <div className="flex items-center gap-2 text-biblio-muted">
                   <Clock className="w-4 h-4 shrink-0" />
                   <span>Inscrit le {formatDate(etudiant.date_inscription || etudiant.created_at)}</span>
@@ -225,8 +261,8 @@ export default function EtudiantDetail() {
                   Champs personnalisés
                 </p>
                 <div className="space-y-1">
-                  {customFields.map(([key, value]) => (
-                    <div key={key} className="flex justify-between text-xs">
+                  {customFields.map(([key, value], index) => (
+                    <div key={`${key}-${index}`} className="flex flex-wrap gap-2 justify-between text-xs [overflow-wrap:anywhere]">
                       <span className="text-biblio-muted">{key}</span>
                       <span className="text-biblio-text font-medium">
                         {value}
@@ -243,14 +279,14 @@ export default function EtudiantDetail() {
                 <p className="text-xs font-medium text-biblio-muted mb-1">
                   Notes
                 </p>
-                <p className="text-xs text-biblio-text italic">
+                <p className="text-xs text-biblio-text italic break-words">
                   {etudiant.notes_admin}
                 </p>
               </div>
             )}
 
             {/* Stats rapides */}
-            <div className="grid grid-cols-2 gap-3 border-t border-white/10 pt-4">
+            {seeLoans && <div className="grid grid-cols-2 gap-3 border-t border-white/10 pt-4">
               <div className="text-center">
                 <p className="text-2xl font-bold text-biblio-accent">
                   {pretsEnCours.length}
@@ -263,12 +299,13 @@ export default function EtudiantDetail() {
                 </p>
                 <p className="text-xs text-biblio-muted">Rendus</p>
               </div>
-            </div>
+            </div>}
           </div>
         </div>
 
         {/* Prêts en cours + historique */}
         <div className="lg:col-span-2 space-y-6">
+          {seeLoans && <>
           {/* Prêts en cours */}
           <div className="bg-biblio-card rounded-xl border border-white/10 overflow-hidden">
             <div className="px-6 py-4 border-b border-white/10 flex items-center gap-2">
@@ -285,7 +322,7 @@ export default function EtudiantDetail() {
             ) : (
               <div className="divide-y divide-white/5">
                 {pretsEnCours.map((p) => {
-                  const statut = getPretStatut(p);
+                  const statut = getPretStatut(p, today);
                   return (
                     <div
                       key={p.id}
@@ -297,8 +334,7 @@ export default function EtudiantDetail() {
                         </p>
                         <p className="text-xs text-biblio-muted">
                           Prêté le {formatDate(p.date_pret)}
-                          {p.date_retour_prevue &&
-                            ` · Retour prévu : ${formatDate(p.date_retour_prevue)}`}
+                          {` · Retour prévu : ${formatDate(p.date_retour_prevue || shiftDay(p.date_pret, 30))}`}
                         </p>
                       </div>
                       <StatusBadge statut={statut} />
@@ -344,8 +380,9 @@ export default function EtudiantDetail() {
             )}
           </div>
 
+          </>}
           {/* Amendes */}
-          {fineError && <p role="alert" className="text-sm text-biblio-danger">{fineError}</p>}
+          {fineError && <p role="alert" className="text-sm text-biblio-danger">{fineError} <button className="underline" disabled={savingFine} onClick={() => fetchData()}>Réessayer la lecture</button></p>}
           {amendes.length > 0 && (
             <div className="bg-biblio-card rounded-xl border border-white/10 overflow-hidden">
               <div className="px-6 py-4 border-b border-white/10 flex items-center gap-2">
@@ -356,7 +393,7 @@ export default function EtudiantDetail() {
                 {(() => {
                   const totalImpaye = amendes
                     .filter((a) => a.statut === "impayee")
-                    .reduce((s, a) => s + Number(a.montant), 0);
+                    .reduce((s, a) => s + Math.round(Number(a.montant) * 100), 0) / 100;
                   return totalImpaye > 0 ? (
                     <span className="ml-auto text-xs px-2 py-0.5 rounded-full bg-biblio-danger/20 text-biblio-danger font-medium">
                       {totalImpaye} DA impayé
@@ -378,7 +415,7 @@ export default function EtudiantDetail() {
                         </span>
                       </p>
                       <p className="text-xs text-biblio-muted">
-                        {a.prets?.livres?.titre || "—"} ·{" "}
+                        {titles.get(a.pret_id) && `${titles.get(a.pret_id)} · `}
                         {formatDate(a.date_creation)}
                       </p>
                     </div>
@@ -425,5 +462,6 @@ export default function EtudiantDetail() {
 }
 
 if (import.meta.env.DEV) {
+  StudentProfile.propTypes = { id: PropTypes.string.isRequired, seeLoans: PropTypes.bool.isRequired };
   StatusBadge.propTypes = { statut: PropTypes.string.isRequired };
 }

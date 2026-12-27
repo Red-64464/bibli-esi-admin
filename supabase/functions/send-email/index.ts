@@ -1,6 +1,6 @@
 // Bibl'ESI — secure mail relay.
 // Secrets stay server-side. The caller must be a library member with the
-// `notifications` permission (or a super administrator).
+// notification and reader/book permissions (or a super administrator).
 
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
@@ -18,43 +18,20 @@ const emailJsServiceId = Deno.env.get("EMAILJS_SERVICE_ID");
 const emailJsTemplateId = Deno.env.get("EMAILJS_TEMPLATE_ID");
 const emailJsReminderTemplateId = Deno.env.get("EMAILJS_TEMPLATE_REMINDER_ID");
 const emailJsPublicKey = Deno.env.get("EMAILJS_PUBLIC_KEY");
-const allowedOrigin = "https://bibliesi-admin.75.119.140.201.nip.io";
-const rateLimits = new Map<string, { count: number; resetAt: number }>();
-
-function headers(request: Request) {
-  const origin = request.headers.get("origin");
-  return {
-    "Access-Control-Allow-Origin": origin === allowedOrigin ? origin : allowedOrigin,
-    "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Content-Type": "application/json; charset=utf-8",
-    Vary: "Origin",
-  };
-}
-
-function reply(request: Request, status: number, body: Record<string, unknown>) {
-  return new Response(JSON.stringify(body), { status, headers: headers(request) });
-}
+import { allowedOrigin, preflight, readObject, reply, takeQuota } from "../_shared/bibliesi.ts";
 
 function shortText(value: unknown, maxLength: number) {
   return typeof value === "string" && value.trim().length <= maxLength ? value.trim() : null;
 }
 
-function email(value: unknown) {
-  const result = shortText(value, 254)?.toLowerCase();
-  return result && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(result) ? result : null;
+function oneLine(value: unknown, limit: number) {
+  if (typeof value !== "string" || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(value)) return null;
+  return shortText(value, limit);
 }
 
-function allowRequest(userId: string) {
-  const now = Date.now();
-  const current = rateLimits.get(userId);
-  if (!current || current.resetAt <= now) {
-    rateLimits.set(userId, { count: 1, resetAt: now + 10 * 60_000 });
-    return true;
-  }
-  if (current.count >= 5) return false;
-  current.count += 1;
-  return true;
+function email(value: unknown) {
+  const result = oneLine(value, 254)?.toLowerCase();
+  return result && /^[a-z0-9._%+'-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(result) ? result : null;
 }
 
 async function sendWithTimeout(payload: Record<string, unknown>) {
@@ -63,6 +40,7 @@ async function sendWithTimeout(payload: Record<string, unknown>) {
   try {
     return await fetch("https://api.resend.com/emails", {
       method: "POST",
+      redirect: "error",
       headers: {
         Authorization: `Bearer ${resendApiKey}`,
         "Content-Type": "application/json",
@@ -81,10 +59,8 @@ async function sendWithEmailJs(payload: Record<string, unknown>) {
   try {
     return await fetch("https://api.emailjs.com/api/v1.0/email/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      // EmailJS may enforce the allowed-origin list even for server-side calls.
-      Origin: allowedOrigin,
-      Referer: `${allowedOrigin}/`,
+      redirect: "error",
+      headers: { "Content-Type": "application/json", Origin: allowedOrigin, Referer: `${allowedOrigin}/` },
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -94,7 +70,8 @@ async function sendWithEmailJs(payload: Record<string, unknown>) {
 }
 
 Deno.serve(async (request) => {
-  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: headers(request) });
+  const early = preflight(request);
+  if (early) return early;
   const resendReady = Boolean(resendApiKey && fromEmail);
   const emailJsReady = Boolean(emailJsServiceId && emailJsTemplateId && emailJsPublicKey);
   if (request.method !== "POST" || !supabaseUrl || !anonKey || !serviceRoleKey || (!resendReady && !emailJsReady))
@@ -109,31 +86,41 @@ Deno.serve(async (request) => {
   });
   const { data: callerData } = await caller.auth.getUser();
   if (!callerData.user) return reply(request, 401, { error: "Session invalide." });
-  if (!allowRequest(callerData.user.id)) return reply(request, 429, { error: "Trop d'e-mails envoyés. Réessayez dans quelques minutes." });
-
+  const actor = callerData.user.id;
+  const canNotify = async () => {
+    const { data: profile, error } = await caller.from("bibli_profiles")
+      .select("role, permissions").eq("id", actor).maybeSingle();
+    if (error || !profile) return false;
+    return profile.role === "super_admin" || (profile.role === "librarian"
+      && profile.permissions?.notifications === true
+      && profile.permissions?.livres_voir === true
+      && profile.permissions?.etudiants_voir === true);
+  };
+  if (!await canNotify()) return reply(request, 403, { error: "Permission de notification requise." });
   const admin = createClient(supabaseUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
-  const { data: profile } = await admin
-    .from("bibli_profiles")
-    .select("role, permissions")
-    .eq("id", callerData.user.id)
-    .maybeSingle();
-  const canNotify = profile?.role === "super_admin" || profile?.permissions?.notifications === true;
-  if (!canNotify) return reply(request, 403, { error: "Permission de notification requise." });
 
-  const body = await request.json().catch(() => null) as Record<string, unknown> | null;
+  if (!(await takeQuota(admin, callerData.user.id, "mail"))) {
+    return reply(request, 429, { error: "Trop d'envois. Patientez avant de réessayer." });
+  }
+  const body = await readObject(request, 24_576);
+  if (body instanceof Response) return body;
   const to = email(body?.to);
-  const subject = shortText(body?.subject, 160);
-  const text = shortText(body?.text ?? "", 5_000);
-  const toName = shortText(body?.toName ?? "", 120) ?? "";
-  const titre = shortText(body?.titre ?? "", 240) ?? "";
-  const dateRetour = shortText(body?.dateRetour ?? "", 32) ?? "";
+  const subject = oneLine(body.subject, 160);
+  const text = shortText(body.text ?? "", 5_000);
+  const toName = oneLine(body.toName ?? "", 120);
+  const titre = oneLine(body.titre ?? "", 240);
+  const dateRetour = oneLine(body.dateRetour ?? "", 32);
+  if (!to || !subject || text === null || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)
+    || toName === null || titre === null || dateRetour === null
+    || (body.templateType !== undefined && body.templateType !== "confirmation" && body.templateType !== "reminder")) {
+    return reply(request, 400, { error: "Destinataire, sujet ou message invalide." });
+  }
   const joursRetard = typeof body?.joursRetard === "number" && Number.isInteger(body.joursRetard)
     ? Math.max(0, Math.min(body.joursRetard, 9_999))
     : 0;
   const templateType = body?.templateType === "reminder" ? "reminder" : "confirmation";
-  if (!to || !subject || text === null) return reply(request, 400, { error: "Destinataire, sujet ou message invalide." });
 
   // A notification may target an enrolled student or another library account,
   // never an arbitrary address supplied by an attacker.
@@ -143,8 +130,14 @@ Deno.serve(async (request) => {
   ]);
   if (!student && !member) return reply(request, 400, { error: "Le destinataire doit être un étudiant inscrit ou un compte bibliothèque." });
 
+  // Le droit ou la session ont pu être révoqués pendant la lecture du corps.
+  if (!await canNotify()) return reply(request, 403, { error: "Session ou permission expirée." });
+  const uncertain = () => reply(request, 502, {
+    uncertain: true, error: "Envoi non confirmé. Vérifiez la réception avant de réessayer.",
+  });
+  let response: Response;
   try {
-    const response = resendReady
+    response = resendReady
       ? await sendWithTimeout({ from: `Bibliothèque ESI <${fromEmail}>`, to: [to], subject, text })
       : await sendWithEmailJs({
           service_id: emailJsServiceId,
@@ -160,35 +153,28 @@ Deno.serve(async (request) => {
             jours_retard: String(joursRetard),
           },
     });
-    const responseText = await response.text();
-    const data = (() => {
-      try {
-        return JSON.parse(responseText || "null");
-      } catch {
-        return null;
-      }
-    })();
-    if (!response.ok) {
-      const providerMessage = typeof data?.text === "string"
-        ? data.text.slice(0, 240)
-        : typeof data?.error === "string"
-          ? data.error.slice(0, 240)
-          : responseText.slice(0, 240) || "Réponse sans détail.";
-      console.error("send-email provider", response.status, providerMessage);
-      return reply(request, 502, {
-        error: `Le fournisseur e-mail a refusé l'envoi (${response.status}).`,
-        detail: providerMessage,
-      });
-    }
-    await admin.from("bibli_activity_logs").insert({
-      actor_id: callerData.user.id,
+  } catch {
+    console.error("send-email provider unavailable");
+    return uncertain();
+  }
+  // Aucun nouvel envoi après une réponse perdue ou un journal indisponible.
+  await response.body?.cancel().catch(() => undefined);
+  if (!response.ok) {
+    console.warn("send-email provider", response.status);
+    if (response.status < 400 || response.status >= 500 || response.status === 408) return uncertain();
+    return reply(request, 502, { uncertain: false, error: "Le fournisseur a refusé le message." });
+  }
+  try {
+    const { error } = await admin.from("bibli_activity_logs").insert({
+      actor_id: actor,
       action_type: "email_envoye",
-      description: `E-mail envoyé vers ${to}`,
+      description: "Notification envoyée par e-mail",
       user_info: "fonction sécurisée send-email",
     });
-    return reply(request, 200, { ok: true, id: data?.id ?? null });
-  } catch (error) {
-    console.error("send-email failure", error instanceof Error ? error.name : "unknown");
-    return reply(request, 502, { error: "Impossible de joindre le fournisseur e-mail." });
+    if (error) console.warn("send-email journal unavailable");
+  } catch {
+    console.warn("send-email journal unavailable");
   }
+  return reply(request, 200, { ok: true });
+
 });

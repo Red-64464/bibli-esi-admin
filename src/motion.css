@@ -49,7 +49,7 @@ details[open] > :not(summary),
   animation: biblio-appear 330ms var(--motion-ease) both;
 }
 
-[data-motion-overlay] > [data-motion-panel] {
+[data-motion-overlay] > .contents > [data-motion-panel] {
   animation: biblio-reveal 360ms var(--motion-ease) both;
 }
 
