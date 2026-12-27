@@ -6,7 +6,8 @@ import { readAllRows } from "../lib/readAllRows";
 import PropTypes from "prop-types";
 import { chartTooltipProps } from "../lib/catalogPropTypes";
 import { useAdminMotion } from "../contexts/useAdminMotion";
-import { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
+import { flushSync } from "react-dom";
 import { supabase } from "../lib/supabase";
 import { useRealtimeTables } from "../lib/realtime";
 import { formatDate } from "../lib/utils";
@@ -101,6 +102,40 @@ function ChartSummary({ children }) {
   );
 }
 
+// Chaque graphique réserve sa place dès le premier rendu. Le décalage se
+// fait dans la carte pour ne pas rendre à nouveau tout le rapport à chaque trame.
+function ReportChart({ order, height, printing, children }) {
+  const slot = useRef(null);
+  const [dimensions, setDimensions] = useState(null);
+  useLayoutEffect(() => {
+    if (dimensions) return;
+    const mount = () => setDimensions({ width: slot.current.clientWidth, height });
+    if (printing) {
+      // Donner la largeur à Recharts sans attendre son ResizeObserver.
+      mount();
+      return;
+    }
+    let remaining = order;
+    let frame;
+    function advance() {
+      if (--remaining === 0) mount();
+      else frame = requestAnimationFrame(advance);
+    }
+    frame = requestAnimationFrame(advance);
+    return () => cancelAnimationFrame(frame);
+  }, [order, height, printing, dimensions]);
+
+  return (
+    <div ref={slot} style={{ height }} aria-busy={!dimensions}>
+      {dimensions && (
+        <ResponsiveContainer width="100%" height={height} initialDimension={dimensions}>
+          {children}
+        </ResponsiveContainer>
+      )}
+    </div>
+  );
+}
+
 export default function Statistiques() {
   const { can } = usePermissions();
   if (!can("livres_voir") || !can("etudiants_voir") || !can("prets_voir")) {
@@ -116,7 +151,8 @@ export default function Statistiques() {
 
 function StatisticsReport() {
   const { reduceMotion } = useAdminMotion();
-  const chartAnimation = { isAnimationActive: !reduceMotion, animationDuration: 450, animationBegin: 0 };
+  const [printing, setPrinting] = useState(false);
+  const chartAnimation = { isAnimationActive: !reduceMotion && !printing, animationDuration: 450, animationBegin: 0 };
   const [rows, setRows] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -124,6 +160,19 @@ function StatisticsReport() {
 
   const request = useRef(0);
   const day = useLibraryDay();
+
+  // Le bouton et l’impression native doivent inclure les graphiques même
+  // si l’aperçu est demandé avant la dernière trame.
+  const preparePrint = useCallback(() => flushSync(() => setPrinting(true)), []);
+  useLayoutEffect(() => {
+    const finishPrint = () => setPrinting(false);
+    window.addEventListener("beforeprint", preparePrint);
+    window.addEventListener("afterprint", finishPrint);
+    return () => {
+      window.removeEventListener("beforeprint", preparePrint);
+      window.removeEventListener("afterprint", finishPrint);
+    };
+  }, [preparePrint]);
   const readStats = useMemo(() => pageReader({
     bibli_prets: () => readAllRows(() => supabase.from("bibli_prets").select(
       "id,livre_id,date_pret,date_retour,date_retour_prevue,created_at,statut,rendu,etudiants:bibli_etudiants(id,nom,prenom)", { count: "exact" },
@@ -169,7 +218,7 @@ function StatisticsReport() {
 
   if (loading && !data) {
     return (
-      <div className="flex justify-center py-20">
+      <div role="status" aria-label="Chargement des statistiques" className="flex justify-center py-20">
         <Loader2 className="w-8 h-8 animate-spin text-biblio-accent" />
       </div>
     );
@@ -212,7 +261,7 @@ function StatisticsReport() {
         <div className="flex gap-2 flex-wrap">
           <button
             disabled={loading}
-            onClick={() => window.print()}
+            onClick={() => { preparePrint(); window.print(); }}
             className="flex items-center gap-2 px-4 py-2 bg-biblio-accent/20 hover:bg-biblio-accent/30 text-biblio-accent text-sm rounded-lg transition-colors print:hidden"
           >
             <Printer className="w-4 h-4" />
@@ -303,7 +352,7 @@ function StatisticsReport() {
       {/* Prêts par mois */}
       <div className="bg-biblio-card rounded-xl border border-white/10 p-5">
         <h2 className="text-base font-semibold mb-4">{periodFilter === "7j" ? "Prêts par jour" : "Prêts par mois"}</h2>
-        <ResponsiveContainer width="100%" height={220}>
+        <ReportChart order={1} height={220} printing={printing}>
           <BarChart data={filteredPretsByMonth} barSize={22}>
             <XAxis
               dataKey="name"
@@ -325,7 +374,7 @@ function StatisticsReport() {
             />
             <Bar {...chartAnimation} dataKey="prêts" fill="var(--color-biblio-accent)" radius={[4, 4, 0, 0]} />
           </BarChart>
-        </ResponsiveContainer>
+        </ReportChart>
         <ChartSummary>
           Total sur la période affichée : {periodLoans} prêt{periodLoans !== 1 ? "s" : ""}.
         </ChartSummary>
@@ -337,7 +386,7 @@ function StatisticsReport() {
           <TrendingUp className="w-4 h-4 text-biblio-accent" />
           Emprunts vs Retours
         </h2>
-        <ResponsiveContainer width="100%" height={220}>
+        <ReportChart order={2} height={220} printing={printing}>
           <LineChart data={filteredPretsByMonth}>
             <CartesianGrid
               stroke="rgba(255,255,255,0.05)"
@@ -388,7 +437,7 @@ function StatisticsReport() {
               activeDot={{ r: 4 }}
             />
           </LineChart>
-        </ResponsiveContainer>
+        </ReportChart>
         <ChartSummary>
           {periodLoans} emprunt{periodLoans !== 1 ? "s" : ""} et {periodReturns} retour{periodReturns !== 1 ? "s" : ""} sur la période affichée.
         </ChartSummary>
@@ -406,7 +455,7 @@ function StatisticsReport() {
               Pas encore de données.
             </p>
           ) : (
-            <ResponsiveContainer width="100%" height={280}>
+            <ReportChart order={3} height={280} printing={printing}>
               <BarChart
                 data={topLivres}
                 layout="vertical"
@@ -434,7 +483,7 @@ function StatisticsReport() {
                 />
                 <Bar {...chartAnimation} dataKey="prêts" fill="var(--color-biblio-accent)" radius={[0, 4, 4, 0]} />
               </BarChart>
-            </ResponsiveContainer>
+            </ReportChart>
           )}
           {topLivres.length > 0 && (
             <ChartSummary>
@@ -454,7 +503,7 @@ function StatisticsReport() {
               Pas encore de données.
             </p>
           ) : (
-            <ResponsiveContainer width="100%" height={280}>
+            <ReportChart order={4} height={280} printing={printing}>
               <PieChart>
                 <Pie {...chartAnimation}
                   data={categories}
@@ -484,7 +533,7 @@ function StatisticsReport() {
                   )}
                 />
               </PieChart>
-            </ResponsiveContainer>
+            </ReportChart>
           )}
           {categories.length > 0 && (
             <ChartSummary>
@@ -538,7 +587,7 @@ function StatisticsReport() {
           <h2 className="text-base font-semibold mb-4">
             Prêts par jour de la semaine
           </h2>
-          <ResponsiveContainer width="100%" height={200}>
+          <ReportChart order={5} height={200} printing={printing}>
             <BarChart data={heatmapJours} barSize={30}>
               <XAxis
                 dataKey="name"
@@ -566,8 +615,8 @@ function StatisticsReport() {
                   return <Cell key={i} fill={`rgb(${r},${g},${b})`} />;
                 })}
               </Bar>
-              </BarChart>
-            </ResponsiveContainer>
+            </BarChart>
+          </ReportChart>
           <ChartSummary>
             {heatmapJours.filter((day) => day.prêts > 0).length > 0
               ? heatmapJours.filter((day) => day.prêts > 0).map((day) => `${day.name} : ${day.prêts}`).join(" · ")
@@ -578,7 +627,7 @@ function StatisticsReport() {
 
         <div className="bg-biblio-card rounded-xl border border-white/10 p-5">
           <h2 className="text-base font-semibold mb-4">Prêts par heure</h2>
-          <ResponsiveContainer width="100%" height={200}>
+          <ReportChart order={6} height={200} printing={printing}>
             <BarChart data={heatmapHeures} barSize={16}>
               <XAxis
                 dataKey="name"
@@ -597,8 +646,8 @@ function StatisticsReport() {
                 cursor={{ fill: "rgba(255,255,255,0.04)" }}
               />
               <Bar {...chartAnimation} dataKey="prêts" fill="#b88791" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+            </BarChart>
+          </ReportChart>
           <ChartSummary>
             {heatmapHeures.filter((hour) => hour.prêts > 0).length > 0
               ? heatmapHeures.filter((hour) => hour.prêts > 0).map((hour) => `${hour.name} : ${hour.prêts}`).join(" · ")
@@ -653,4 +702,10 @@ if (import.meta.env.DEV) {
   DarkTooltip.propTypes = chartTooltipProps;
   PieTooltip.propTypes = chartTooltipProps;
   ChartSummary.propTypes = { children: PropTypes.node.isRequired };
+  ReportChart.propTypes = {
+    order: PropTypes.number.isRequired,
+    height: PropTypes.number.isRequired,
+    printing: PropTypes.bool.isRequired,
+    children: PropTypes.element.isRequired,
+  };
 }

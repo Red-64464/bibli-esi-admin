@@ -53,7 +53,8 @@ import { usePermissions } from "../contexts/usePermissions";
 import { readAllRows } from "../lib/readAllRows";
 import { parseBookScan, readScannedBook } from "../lib/bookScan";
 import { pendingReference, resolvePendingBook } from "../lib/pendingRemoval";
-import { pinnedClient } from "../lib/draftSession";
+import { assertIdentity, pinnedClient, sameDraftSession } from "../lib/draftSession";
+import { importCsvBooks, MAX_CSV_BYTES, MAX_CSV_ROWS } from "../lib/bookCsvImport";
 import { formatShelfLocation, shelfCode } from "../lib/shelfLocation";
 import { bookSchema, externalBookSchema, parseOrMessage, isbnVariants, normalizeISBN } from "../lib/validation";
 import { enqueueOfflineAction, shouldQueueWriteError } from "../lib/offlineQueue";
@@ -318,6 +319,15 @@ export default function Livres() {
   const [csvRows, setCsvRows] = useState([]); // all parsed rows
   const [importLoading, setImportLoading] = useState(false);
   const [importSuccess, setImportSuccess] = useState(null); // { inserted, skipped }
+  const importIdentity = useRef(null);
+  useEffect(() => {
+    importIdentity.current = null;
+    setCsvRows([]);
+    setShowImportModal(false);
+    setImportLoading(false);
+    setImportSuccess(null);
+    return () => { importIdentity.current = null; };
+  }, [session?.generation, canAdd]);
 
   // Figer la version à la sélection. Un rafraîchissement ne doit pas valider une autre version.
   const [selectedIds, setSelectedIds] = useState(new Map());
@@ -927,6 +937,7 @@ export default function Livres() {
   // ── CSV Import handlers ──
   const closeImport = () => {
     if (importLoading) return;
+    importIdentity.current = null;
     setShowImportModal(false);
     setError("");
     setCsvRows([]);
@@ -936,11 +947,14 @@ export default function Livres() {
   const handleCsvFileChange = (e) => {
     const file = e.target.files[0];
     if (!file || importLoading || !canAdd) return;
+    const identity = { ownerId: session.id, generation: session.generation };
+    importIdentity.current = identity;
+    const current = () => importIdentity.current === identity && sameDraftSession(identity);
     e.target.value = "";
     setError("");
     setCsvRows([]);
     setImportSuccess(null);
-    if (!/\.csv$/i.test(file.name) || !file.size || file.size > 5 * 1024 * 1024) {
+    if (!/\.csv$/i.test(file.name) || !file.size || file.size > MAX_CSV_BYTES) {
       setError("Choisissez un fichier CSV non vide de 5 Mo maximum.");
       return;
     }
@@ -948,10 +962,19 @@ export default function Livres() {
     Papa.parse(file, {
       header: true,
       skipEmptyLines: "greedy",
+      preview: MAX_CSV_ROWS + 1,
       transformHeader: (h) => h.trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase(),
-      error: () => { setImportLoading(false); setError("Impossible de lire ce fichier CSV."); },
-      complete: (results) => {
+      error: () => {
+        if (!current()) return;
         setImportLoading(false);
+        setError("Impossible de lire ce fichier CSV.");
+      },
+      complete: (results) => {
+        if (!current()) return;
+        setImportLoading(false);
+        if (results.meta?.truncated || results.data?.length > MAX_CSV_ROWS) {
+          return setError("Limitez chaque fichier à 5 000 lignes de livres.");
+        }
         if (!results.meta?.fields?.includes("titre")) return setError("La colonne « titre » est obligatoire.");
         if (Object.keys(results.meta.renamedHeaders || {}).length) return setError("En-têtes en double dans le fichier CSV.");
         if (!results.data?.length) return setError("Aucune ligne à importer.");
@@ -967,6 +990,12 @@ export default function Livres() {
 
   const handleCsvImport = async () => {
     if (!canAdd || !csvRows.length || importLoading || bookWrite.current) return;
+    const identity = importIdentity.current;
+    if (!identity || !sameDraftSession(identity)) return;
+    const guard = () => {
+      assertIdentity(identity);
+      if (importIdentity.current !== identity) throw new Error("Import interrompu.");
+    };
     bookWrite.current = true;
     setImportLoading(true);
     setError("");
@@ -1013,53 +1042,29 @@ export default function Livres() {
         throw new Error(`Corrigez ${invalidRows.slice(0, 3).join(" ; ")}${invalidRows.length > 3 ? "…" : ""}`);
       }
 
-      const duplicateIsbnInFile = new Set();
-      const seenIsbns = new Set();
-      candidates.forEach((book) => {
-        if (!book.isbn) return;
-        if (seenIsbns.has(book.isbn)) duplicateIsbnInFile.add(book.isbn);
-        seenIsbns.add(book.isbn);
-      });
-      if (duplicateIsbnInFile.size) {
-        throw new Error(`ISBN dupliqué dans le fichier : ${[...duplicateIsbnInFile].slice(0, 3).join(", ")}`);
-      }
-
-      const existingIsbns = new Set();
-      const isbns = [...seenIsbns].flatMap(isbnVariants);
-      const LOOKUP_CHUNK = 100;
-      for (let i = 0; i < isbns.length; i += LOOKUP_CHUNK) {
-        const { data: existing, error: existingError } = await supabase
-          .from("bibli_livres")
-          .select("isbn")
-          .in("isbn", isbns.slice(i, i + LOOKUP_CHUNK));
-        if (existingError) throw existingError;
-        existing?.forEach((book) => existingIsbns.add(normalizeISBN(book.isbn)));
-      }
-      const toInsert = candidates.filter((book) => !book.isbn || !existingIsbns.has(book.isbn));
-      const skipped = candidates.length - toInsert.length;
-      if (!toInsert.length) {
-        setError("Aucun livre importé : tous les ISBN sont déjà présents dans le catalogue.");
-        return;
-      }
-
-      // Une seule transaction évite un import à moitié terminé en cas de panne.
-      const { error: insertError } = await supabase.from("bibli_livres").insert(toInsert);
-      if (insertError) throw insertError;
-      const inserted = toInsert.length;
-
-      await logActivity({
-        action_type: "livre_ajoute",
-        description: `Import CSV : ${inserted} livre(s) importé(s)`,
-        user_info: session?.username || "",
-      });
+      const client = await pinnedClient(identity);
+      guard();
+      const { inserted, skipped } = await importCsvBooks(client, candidates, identity.ownerId, guard);
+      guard();
+      // Garder le journal sur le même compte, sans renvoyer le lot si le journal échoue.
+      try {
+        await client.from("bibli_activity_logs").insert([{
+          action_type: "livre_ajoute",
+          description: `Import CSV : ${inserted} livre(s) importé(s)`,
+          user_info: session?.username || "",
+        }]);
+      } catch { /* L’import est déjà enregistré. */ }
+      guard();
       setImportSuccess({ inserted, skipped });
       setCsvRows([]);
       await Promise.all([fetchLivres(), fetchCategories(), fetchShelves()]);
     } catch (err) {
-      setError("Erreur lors de l'import CSV : " + err.message);
+      if (importIdentity.current === identity && sameDraftSession(identity)) {
+        setError("Erreur lors de l'import CSV : " + err.message);
+      }
     } finally {
       bookWrite.current = false;
-      setImportLoading(false);
+      if (importIdentity.current === identity && sameDraftSession(identity)) setImportLoading(false);
     }
   };
 

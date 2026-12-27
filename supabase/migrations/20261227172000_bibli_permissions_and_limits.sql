@@ -64,6 +64,7 @@ create policy bibli_categories_manager on public.bibli_categories for all to aut
 create or replace function private.bibli_valid_isbn(code text)
 returns boolean immutable strict language sql set search_path = '' as $$
   select case
+    when code = '0000000000' then false
     when code ~ '^97[89][0-9]{10}$' then
       (select sum(substr(code,i,1)::int * case when i % 2 = 1 then 1 else 3 end) % 10 = 0 from generate_series(1,13) i)
     when code ~ '^[0-9]{9}[0-9X]$' then

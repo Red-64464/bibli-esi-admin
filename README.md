@@ -10,6 +10,18 @@ Pour une mise en ligne, préparer ensemble le dépôt public et ce dépôt. Vér
 
 Les essais d’écriture utilisent des comptes fictifs isolés. Le script `deploy/verify-production.sh` contrôle les accès par des lectures agrégées et les réponses HTTP anonymes sur le VPS. Il ne valide pas les opérations d’un utilisateur connecté. Vérifier séparément les sauvegardes, les révisions servies et la reprise de l’application installée.
 
+### Import et reprise sur incident
+
+Un import CSV accepte au maximum 5 000 lignes, 5 Mio de fichier et 5 Mio de données à envoyer. Si plusieurs lignes sans ISBN peuvent correspondre au même titre, vérifier les auteurs et les éditions avant de réessayer. L’import ne fusionne aucune fiche. Une édition distincte sans ISBN peut être ajoutée manuellement après contrôle.
+
+Les nouvelles sauvegardes hors ligne sont chiffrées et associées à leur propriétaire. Après un incident temporaire, la reprise automatique attend au moins 30 secondes, puis 2 minutes et enfin 10 minutes. Un conflit ou un refus de permission suspend l’envoi. Vérifier la fiche et les droits avant de cliquer sur « Synchroniser les sauvegardes locales ». Ne pas vider les données du navigateur tant que des sauvegardes restent en attente.
+
+Le cache privé de recherche ne reçoit que des métadonnées validées pour 1 heure ou 30 jours. Au plafond de 5 000 ISBN, les notices existantes restent actualisables. Les nouvelles recherches peuvent toujours aboutir sans enregistrement dans ce cache. Surveiller la capacité avant de fixer une politique de purge. La limite ne concerne ni les titres du catalogue ni les exemplaires.
+
+### Contrôles de livraison
+
+Sur une infrastructure partagée, préparer la suspension à la source des trois fonctions de bibliothèque et la vérifier sur le moteur de test. Laisser expirer les anciens processus de traitement avant la migration, puis vérifier que les nouveaux répondent sur chaque route. Une copie de fichier réussie ne confirme pas le chargement du code. Conserver les protections en cas de retour arrière et isoler la fonction défaillante. Ne jamais republier une version autorisant les modifications de comptes étrangers à la bibliothèque.
+
 ## Mon avis global sur le projet
 
 Le projet est déjà sur une **bonne base produit** : l'interface couvre les besoins les plus visibles d'une bibliothèque (livres, étudiants, prêts, statistiques, paramètres, historique) et la structure reste lisible pour un projet front connecté à Supabase.

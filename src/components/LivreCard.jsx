@@ -71,9 +71,9 @@ export default function LivreCard({
         {livre.categorie && (
           <p className="text-xs text-biblio-accent">{livre.categorie}</p>
         )}
-        <p className="text-xs text-biblio-muted font-mono">
-          ISBN : {livre.isbn}
-        </p>
+        {livre.isbn && (
+          <p className="text-xs text-biblio-muted font-mono">ISBN : {livre.isbn}</p>
+        )}
         {livre.emplacement && (
           <p className="text-xs text-biblio-muted">📍 {formatShelfLocation(livre.emplacement)}</p>
         )}
