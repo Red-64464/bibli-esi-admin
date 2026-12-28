@@ -14,7 +14,7 @@ import { supabase } from "../lib/supabase";
 import { draftIdentity, pinnedClient, sameDraftSession } from "../lib/draftSession";
 import { useRealtimeTables } from "../lib/realtime";
 import { SETTING_DEFAULTS, saveSettings } from "../lib/settings";
-import { editSetting, pendingSettings, remainingSettings } from "../lib/settingsDraft";
+import { confirmedChanges, editSetting, pendingSettings, remainingSettings } from "../lib/settingsDraft";
 import { sendEmail, buildReminderEmail } from "../lib/email";
 import {
   Bell,
@@ -85,7 +85,7 @@ function ReminderPage({ canEdit, seeLoans }) {
   const settings = { ...confirmed, ...patch };
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState(null);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
 
@@ -143,13 +143,18 @@ function ReminderPage({ canEdit, seeLoans }) {
       if (revision.current !== current) return;
       const lists = reminderLists(loans, { ...SETTING_DEFAULTS, ...settings }, today);
       setStoredSettings(settings);
+      setSaved(previous => confirmedChanges(previous, settings));
       setDraft(previous => discard === true ? {} : remainingSettings(previous, settings, SETTING_DEFAULTS));
       if (discard === true) setError("");
       setTodayReminders(lists.current);
       setPreviewLoans(lists.preview);
       setLoadError("");
+      return settings;
     } catch {
-      if (revision.current === current) setLoadError("Impossible de charger les rappels.");
+      if (revision.current === current) {
+        setSaved(null);
+        setLoadError("Impossible de charger les rappels.");
+      }
     } finally {
       if (revision.current === current) {
         setLoading(false);
@@ -201,17 +206,24 @@ function ReminderPage({ canEdit, seeLoans }) {
     writing.current = true;
     try {
       setSaving(true);
+      setSaved(null);
       setError("");
       const changed = { ...patch };
       if ("reminder_days_before" in changed) changed.reminder_days_before = String(reminderDays);
       await saveSettings(changed, storedSettings, identity);
       if (!active.current || !sameDraftSession(identity)) return;
-      setStoredSettings(previous => ({ ...previous, ...changed }));
       setDraft({});
-      setSaved(true);
-      clearTimeout(savedTimer.current);
-      savedTimer.current = setTimeout(() => setSaved(false), 3000);
-      await loadAll(new Set(["bibli_settings"]));
+      const latest = await loadAll(new Set(["bibli_settings"]));
+      if (!active.current || !sameDraftSession(identity)) return;
+      if (!latest) {
+        setError("Enregistrement effectué. Vérifie les valeurs après actualisation.");
+      } else if (!confirmedChanges(changed, latest)) {
+        setError("Paramètres modifiés ailleurs après l’enregistrement. La dernière version est affichée.");
+      } else {
+        setSaved(changed);
+        clearTimeout(savedTimer.current);
+        savedTimer.current = setTimeout(() => setSaved(null), 3000);
+      }
     } catch (problem) {
       if (!active.current || !sameDraftSession(identity)) return;
       setError(problem?.code === "PT409"
@@ -312,7 +324,7 @@ function ReminderPage({ canEdit, seeLoans }) {
 
   const set = (key, value) => {
     if (!canEdit || writing.current) return;
-    setSaved(false);
+    setSaved(null);
     setError("");
     setDraft(previous => editSetting(previous, storedSettings, SETTING_DEFAULTS, key, value));
   };

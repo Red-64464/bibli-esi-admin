@@ -811,6 +811,7 @@ export default function Livres() {
     setError("");
     const identity = { ownerId: session.id, generation: session.generation };
     let receipt;
+    let checkVersion = false;
     try {
       const categorie = resolveCategorySelection(
         editForm.categorie,
@@ -844,6 +845,7 @@ export default function Livres() {
         && await findExistingBook(validatedBook, editLivre.id, client)) {
         throw new Error("Cet ISBN appartient déjà à une autre fiche.");
       }
+      checkVersion = true;
       if (editImageFile) {
         couverture_url = recoverable?.file === editImageFile ? recoverable.url
           : await uploadCover(editImageFile, client, editLivre);
@@ -867,8 +869,9 @@ export default function Livres() {
       if (err) throw err;
       if (saved?.[0]?.id !== editLivre.id) throw new Error("La fiche a changé ou n’est plus modifiable. Rouvrez-la avant de réessayer.");
 
+      checkVersion = false;
       receipt = undefined;
-      setUploadedCover(null);
+      setUploadedCover(previous => previous?.bookId === editLivre.id ? null : previous);
       await logActivity({
         action_type: "livre_modifie",
         description: `Livre « ${editInput.titre} » modifié (ISBN: ${editInput.isbn || "—"} | Auteur: ${editInput.auteur || "—"} | Catégorie: ${editInput.categorie || "—"} | Éditeur: ${editInput.editeur || "—"} | Année: ${editInput.annee || "—"} | Statut: ${editInput.statut || "—"})`,
@@ -884,6 +887,11 @@ export default function Livres() {
     } catch (err) {
       if (!sameDraftSession(identity)) return;
       if (receipt) setUploadedCover(receipt);
+      // Le temps réel peut avoir manqué la modification. Ne pas écraser le brouillon ouvert.
+      if (checkVersion && navigator.onLine) {
+        await fetchLivres(true);
+        if (!sameDraftSession(identity)) return;
+      }
       const message = shouldQueueWriteError(err)
         ? "Connexion indisponible. Vérifiez la fiche après reconnexion."
         : "Erreur lors de la modification. " + (err?.message || "Réessayez.");

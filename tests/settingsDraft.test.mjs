@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { editSetting, pendingSettings, remainingSettings, settingsRequest } from "../src/lib/settingsDraft.js";
+import { confirmedChanges, editSetting, pendingSettings, remainingSettings, settingsRequest } from "../src/lib/settingsDraft.js";
 
 const defaults = { days: "3", enabled: "false", comment: "" };
 
@@ -41,6 +41,15 @@ test("la relecture après une réponse perdue ne renvoie pas une valeur déjà a
   const next = remainingSettings(both, confirmed, defaults);
   assert.deepEqual(pendingSettings(next, confirmed), { patch: { days: "7" }, conflict: false });
   assert.deepEqual(remainingSettings(next, { ...confirmed, days: "7" }, defaults), {});
+});
+
+test("un succès exige une relecture concordante des champs enregistrés", () => {
+  const request = { days: "7", enabled: "true" };
+  assert.equal(confirmedChanges(request, null), null);
+  assert.equal(confirmedChanges(null, request), null);
+  assert.equal(confirmedChanges(request, { days: "7" }), null);
+  assert.equal(confirmedChanges(request, { ...request, days: "8" }), null);
+  assert.equal(confirmedChanges(request, { ...request, comment: "autre champ" }), request);
 });
 
 test("le contrat refuse une clé retirée, héritée ou une valeur non textuelle", () => {

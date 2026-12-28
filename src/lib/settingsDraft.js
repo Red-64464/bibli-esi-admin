@@ -22,6 +22,12 @@ export function pendingSettings(draft, stored) {
   return { patch, conflict };
 }
 
+// Ne conserver une confirmation que pour les valeurs réellement relues.
+export function confirmedChanges(changes, stored) {
+  if (!changes || !stored) return null;
+  return Object.keys(changes).every(key => stored[key] === changes[key]) ? changes : null;
+}
+
 export function settingsRequest(changes, stored, defaults) {
   const expected = {};
   for (const [key, value] of Object.entries(changes)) {

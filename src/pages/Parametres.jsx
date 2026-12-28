@@ -7,6 +7,7 @@ import {
   SETTING_DEFAULTS,
   DEFAULT_HOURS,
 } from "../lib/settings";
+import { confirmedChanges } from "../lib/settingsDraft";
 import { logActivity } from "../lib/activityLog";
 import { pinnedClient, sameDraftSession } from "../lib/draftSession";
 import { useRealtimeTables } from "../lib/realtime";
@@ -151,7 +152,7 @@ function SettingsEditor() {
   const [hours, setHours] = useState(null); // parsed library_hours
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState(null);
   const [error, setError] = useState("");
   const [showConfirmReset, setShowConfirmReset] = useState(false);
   const confirmedTest = useRef(null);
@@ -168,6 +169,7 @@ function SettingsEditor() {
   const showStored = useCallback((stored) => {
     const next = { ...SETTING_DEFAULTS, ...stored };
     originalFormRef.current = stored;
+    setSaved(previous => confirmedChanges(previous, stored));
     setForm(next);
     setConfirmedClosed(next.library_is_closed === "true");
     setHours(parseHours(next.library_hours));
@@ -183,7 +185,10 @@ function SettingsEditor() {
       const stored = await getStoredSettings();
       if (request === revision.current && !editing.current && !writing.current) showStored(stored);
     } catch {
-      if (request === revision.current) setError("Impossible de charger les paramètres.");
+      if (request === revision.current) {
+        setSaved(null);
+        setError("Impossible de charger les paramètres.");
+      }
     } finally {
       if (request === revision.current) setLoading(false);
     }
@@ -199,13 +204,13 @@ function SettingsEditor() {
   useRealtimeTables(["bibli_settings"], readSettings);
 
   const set = (key, value) => {
-    setSaved(false);
+    setSaved(null);
     setDirty(true);
     setForm((prev) => ({ ...prev, [key]: value }));
   };
 
   const setHour = (jour, field, value) => {
-    setSaved(false);
+    setSaved(null);
     setDirty(true);
     setHours((prev) => ({
       ...prev,
@@ -214,7 +219,7 @@ function SettingsEditor() {
   };
 
   const applyHoursPreset = (preset) => {
-    setSaved(false);
+    setSaved(null);
     setDirty(true);
     setHours((prev) => {
       const next = { ...prev };
@@ -233,7 +238,7 @@ function SettingsEditor() {
       return;
     }
     setError("");
-    setSaved(false);
+    setSaved(null);
     setDirty(true);
     setHours((prev) => {
       const next = { ...prev };
@@ -296,7 +301,7 @@ function SettingsEditor() {
     const current = () => revision.current === request && sameDraftSession(identity);
     writing.current = true;
     setSaving(true);
-    setSaved(false);
+    setSaved(null);
     setError("");
     try {
       const client = await saveSettings(changes, previous, identity);
@@ -316,12 +321,12 @@ function SettingsEditor() {
       if (!latest) {
         setError("Enregistrement effectué. Rechargez les paramètres pour vérifier la dernière version.");
         setNeedsReload(true);
-      } else if (keys.some(key => latest[key] !== changes[key])) {
+      } else if (!confirmedChanges(changes, latest)) {
         setError("Paramètres modifiés ailleurs après l’enregistrement. La dernière version est affichée.");
       } else {
-        setSaved(true);
+        setSaved(changes);
         clearTimeout(savedTimer.current);
-        savedTimer.current = setTimeout(() => setSaved(false), 3000);
+        savedTimer.current = setTimeout(() => setSaved(null), 3000);
       }
     } catch (problem) {
       if (!current()) return;
@@ -329,7 +334,7 @@ function SettingsEditor() {
       const latest = await pinnedClient(identity).then(getStoredSettings).catch(() => null);
       if (!current()) return;
       if (latest) setConfirmedClosed(latest.library_is_closed === "true");
-      if (latest && keys.length && keys.every(key => latest[key] === changes[key])) {
+      if (keys.length && confirmedChanges(changes, latest)) {
         showStored(latest);
         setError("Les valeurs souhaitées sont déjà enregistrées. Aucun nouvel envoi nécessaire.");
       } else if (problem?.code === "PT409" || !latest || keys.some(key => latest[key] !== previous[key])) {
@@ -360,7 +365,7 @@ function SettingsEditor() {
       setTestingNotifications(true);
       setTestSent(false);
       setTestError("");
-      setSaved(false);
+      setSaved(null);
       await sendNotificationTest(testEmail, confirmedTest);
       await logActivity({
         action_type: "notifications_test",
