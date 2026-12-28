@@ -503,12 +503,18 @@ function ReminderPage({ canEdit, seeLoans }) {
           )}
           Enregistrer
         </button>
-        {saved && (
-          <span className="flex items-center gap-1.5 text-sm text-biblio-success">
-            <CheckCircle className="w-4 h-4" />
-            Paramètres enregistrés
-          </span>
-        )}
+        <span
+          role="status"
+          aria-atomic="true"
+          className={saved ? "flex items-center gap-1.5 text-sm text-biblio-success" : "sr-only"}
+        >
+          {saved && (
+            <>
+              <CheckCircle className="w-4 h-4" aria-hidden="true" />
+              Paramètres enregistrés
+            </>
+          )}
+        </span>
       </div>
       </>}
 
